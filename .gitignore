@@ -1,0 +1,9 @@
+/target
+*.duckdb
+*.duckdb.wal
+*.parquet
+gl_test_xlsx/
+gl_parquet_shards/
+vendor/
+.cargo/config.toml
+

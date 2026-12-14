@@ -1,0 +1,202 @@
+use eframe::egui::{self, Color32, RichText, Stroke};
+
+use crate::theme::{self, ACCENT, BG_ELEVATED, BG_SURFACE, BORDER, SUCCESS, TEXT_MUTED, TEXT_PRIMARY};
+use crate::ui::grid_tab::GridTabState;
+use crate::ui::import_tab::{ImportAction, ImportTabState};
+use crate::worker::{DbWorker, WorkerResponse};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Import,
+    Grid,
+}
+
+pub struct RustdApp {
+    tab: ActiveTab,
+    import_tab: ImportTabState,
+    grid_tab: GridTabState,
+    worker: DbWorker,
+}
+
+impl RustdApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply_theme(&cc.egui_ctx);
+        let worker = DbWorker::spawn(cc.egui_ctx.clone());
+        Self {
+            tab: ActiveTab::Import,
+            import_tab: ImportTabState::default(),
+            grid_tab: GridTabState::default(),
+            worker,
+        }
+    }
+
+    fn drain_worker(&mut self) {
+        while let Some(resp) = self.worker.try_recv() {
+            match resp {
+                WorkerResponse::DbOpened {
+                    path,
+                    is_writable,
+                    result,
+                } => {
+                    self.grid_tab
+                        .on_db_opened(&self.worker, path, is_writable, result);
+                }
+                WorkerResponse::SummaryReady {
+                    query_id,
+                    elapsed_ms,
+                    result,
+                } => {
+                    self.grid_tab
+                        .on_summary_ready(query_id, elapsed_ms, result);
+                }
+                WorkerResponse::SliceReady {
+                    query_id,
+                    offset,
+                    elapsed_ms,
+                    rows,
+                    error,
+                } => {
+                    self.grid_tab
+                        .on_slice_ready(query_id, offset, elapsed_ms, rows, error);
+                }
+                WorkerResponse::DistinctReady {
+                    request_id,
+                    col,
+                    result,
+                } => {
+                    self.grid_tab.on_distinct_ready(request_id, col, result);
+                }
+                WorkerResponse::RangeStatsReady {
+                    query_id,
+                    range,
+                    result,
+                } => {
+                    self.grid_tab
+                        .on_range_stats_ready(query_id, range, result);
+                }
+                WorkerResponse::EditsApplied {
+                    count,
+                    is_undo,
+                    result,
+                } => {
+                    self.grid_tab
+                        .on_edits_applied(&self.worker, count, is_undo, result);
+                }
+                WorkerResponse::ExportDone { kind, path, result } => {
+                    self.grid_tab.on_export_done(kind, path, result);
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for RustdApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_worker();
+
+        match self.import_tab.poll_progress() {
+            ImportAction::LoadDbAndNotify(db_path) => {
+                self.grid_tab.open_db(&self.worker, db_path);
+            }
+            ImportAction::PrepareWriteDb | ImportAction::SwitchToGrid | ImportAction::None => {}
+        }
+
+        // Compact ~38px top header bar
+        egui::TopBottomPanel::top("top_bar")
+            .exact_height(38.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    theme::pill_badge(ui, "rustd v2", ACCENT.gamma_multiply(0.25), ACCENT);
+                    ui.add_space(6.0);
+
+                    tab_button(
+                        ui,
+                        &mut self.tab,
+                        ActiveTab::Import,
+                        "1. Clean & Import",
+                    );
+                    tab_button(
+                        ui,
+                        &mut self.tab,
+                        ActiveTab::Grid,
+                        "2. Grid View & Analysis",
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Open DB...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("DuckDB / Parquet", &["duckdb", "parquet"])
+                                .pick_file()
+                            {
+                                self.grid_tab.open_db(&self.worker, path);
+                                self.tab = ActiveTab::Grid;
+                            }
+                        }
+
+                        if let Some(db) = &self.grid_tab.db_path {
+                            let label = db
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("dataset");
+                            if self.grid_tab.db_ready {
+                                theme::pill_badge(
+                                    ui,
+                                    label,
+                                    SUCCESS.gamma_multiply(0.18),
+                                    SUCCESS,
+                                );
+                            } else {
+                                theme::pill_badge(ui, label, BG_ELEVATED, TEXT_MUTED);
+                            }
+                        } else {
+                            theme::pill_badge(ui, "No Dataset", BG_ELEVATED, TEXT_MUTED);
+                        }
+                    });
+                });
+            });
+
+        match self.tab {
+            ActiveTab::Import => {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::BG_APP)
+                            .inner_margin(egui::Margin::same(12)),
+                    )
+                    .show(ctx, |ui| match self.import_tab.ui(ui, ctx) {
+                        ImportAction::PrepareWriteDb => {
+                            self.grid_tab.close_db(&self.worker);
+                        }
+                        ImportAction::LoadDbAndNotify(db_path) => {
+                            self.grid_tab.open_db(&self.worker, db_path);
+                        }
+                        ImportAction::SwitchToGrid => {
+                            self.tab = ActiveTab::Grid;
+                        }
+                        ImportAction::None => {}
+                    });
+            }
+            ActiveTab::Grid => {
+                self.grid_tab.ui(ctx, &self.worker);
+            }
+        }
+    }
+}
+
+fn tab_button(ui: &mut egui::Ui, current: &mut ActiveTab, target: ActiveTab, label: &str) {
+    let active = *current == target;
+    let fill = if active { ACCENT } else { BG_ELEVATED };
+    let text_col = if active { Color32::WHITE } else { TEXT_PRIMARY };
+    let btn = egui::Button::new(RichText::new(label).color(text_col).strong())
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, if active { ACCENT } else { BORDER }));
+    if ui.add(btn).clicked() {
+        *current = target;
+    }
+}
