@@ -203,10 +203,42 @@ pub fn draw_dotted_rect(
     let period = dot_len + gap_len;
     let offset = phase.rem_euclid(period);
 
-    draw_dotted_segment(painter, rect.left_top(), rect.right_top(), stroke, dot_len, gap_len, offset);
-    draw_dotted_segment(painter, rect.right_top(), rect.right_bottom(), stroke, dot_len, gap_len, offset);
-    draw_dotted_segment(painter, rect.right_bottom(), rect.left_bottom(), stroke, dot_len, gap_len, offset);
-    draw_dotted_segment(painter, rect.left_bottom(), rect.left_top(), stroke, dot_len, gap_len, offset);
+    draw_dotted_segment(
+        painter,
+        rect.left_top(),
+        rect.right_top(),
+        stroke,
+        dot_len,
+        gap_len,
+        offset,
+    );
+    draw_dotted_segment(
+        painter,
+        rect.right_top(),
+        rect.right_bottom(),
+        stroke,
+        dot_len,
+        gap_len,
+        offset,
+    );
+    draw_dotted_segment(
+        painter,
+        rect.right_bottom(),
+        rect.left_bottom(),
+        stroke,
+        dot_len,
+        gap_len,
+        offset,
+    );
+    draw_dotted_segment(
+        painter,
+        rect.left_bottom(),
+        rect.left_top(),
+        stroke,
+        dot_len,
+        gap_len,
+        offset,
+    );
 }
 
 fn draw_dotted_segment(
@@ -234,4 +266,54 @@ fn draw_dotted_segment(
         }
         t += period;
     }
+}
+
+/// Renders a crisp PASS / WARNING / FAIL status pill badge.
+pub fn validation_badge(ui: &mut egui::Ui, status: &str) {
+    let (bg, fg) = match status {
+        "PASS" | "COMPLETE" => (SUCCESS.gamma_multiply(0.18), SUCCESS),
+        "WARNING" | "COMPLETE_WITH_WARNINGS" => (WARNING.gamma_multiply(0.20), WARNING),
+        "FAIL" | "COMPLETE_WITH_ERRORS" => (DANGER.gamma_multiply(0.20), DANGER),
+        _ => (BG_ELEVATED, TEXT_MUTED),
+    };
+    pill_badge(ui, status, bg, fg);
+}
+
+/// Animated indeterminate progress bar used when exact total worksheet row counts are unknown.
+pub fn indeterminate_progress_bar(ui: &mut egui::Ui, height: f32, label: &str) {
+    let desired = egui::vec2(ui.available_width().max(120.0), height);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 4.0, BG_ELEVATED);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0_f32, BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    let t = ui.input(|i| i.time) as f32;
+    let bar_w = (rect.width() * 0.28).max(36.0);
+    let travel = (rect.width() - bar_w).max(1.0);
+    let phase = (t * 0.65) % 2.0;
+    let norm = if phase <= 1.0 { phase } else { 2.0 - phase };
+    let x0 = rect.left() + norm * travel;
+    let bar_rect = Rect::from_min_max(
+        Pos2::new(x0, rect.top() + 1.5),
+        Pos2::new((x0 + bar_w).min(rect.right() - 1.5), rect.bottom() - 1.5),
+    );
+    painter.rect_filled(bar_rect, 3.0, ACCENT);
+
+    if !label.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(11.0),
+            TEXT_PRIMARY,
+        );
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
 }

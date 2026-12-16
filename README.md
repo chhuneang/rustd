@@ -1,96 +1,86 @@
 # rustd
 
-**rustd** is a fast Windows desktop app for cleaning messy General Ledger (`.xlsx`) exports and exploring millions of rows in a mini-Excel grid—without watching Excel freeze or crash.
+**rustd** is a lossless, high-performance desktop Excel data viewer and financial audit analysis workbench built in Rust with **DuckDB**, **Apache Parquet**, streaming OOXML parsing, and an interactive **egui/eframe** mini-Excel grid.
 
-If you work in finance, accounting, or audit, you probably know the pain: a client sends over a folder of multi-sheet GL workbooks with slightly different column names, blank header rows, weird number formatting, and millions of lines. Opening them in Excel takes forever, and stitching them together by hand is miserable. **rustd** handles the heavy lifting locally on your machine using Rust, DuckDB, and Parquet.
-
----
-
-## What it does
-
-### 1. Clean & Import (Tab 1)
-- **Fast header pre-scan:** Instead of blindly importing millions of rows, click **Scan Headers** first. It checks the top rows of every sheet in seconds, auto-detects where the real header row starts, and shows sample values from each column.
-- **Interactive column mapping:** Map shifting ERP/client headers to a clean, standard GL schema (`posting_date`, `journal_id`, `account_code`, `account_name`, `cost_center`, `currency`, `debit`, `credit`, `fx_rate`, `memo`) or mark extra columns to ignore.
-- **Reusable mapping profiles:** Save your column mappings as JSON files (`./mapping_profiles/`) so next month's export from the same client or ERP maps automatically.
-- **Parallel cleaning:** Uses all CPU cores to clean and load workbooks into a local `.duckdb` database (with optional sharded Parquet output for very large datasets), while showing live progress and an audit log of row counts and dirty cells.
-
-### 2. Grid View & Analysis (Tab 2)
-- **Virtualized mini-Excel grid:** Scroll, sort, and filter across millions of rows smoothly—queries run in the background on DuckDB so the UI stays responsive.
-- **Quick filters & live totals:** Filter by quick search, account code/name, cost center, currency, journal ID, or date range. A top KPI strip updates **Matching Rows**, **SUM(Debit)**, **SUM(Credit)**, and **Net (Dr - Cr)** automatically (turning green when balanced at `0.00`).
-- **Real cell & range selection:** Click a cell or drag across a rectangular range just like Excel.
-  - Press **`Ctrl+C`** to copy the selection as tab-separated values (full unrounded precision) ready to paste straight into Excel.
-  - Watch the bottom status bar for instant **`Count`** and **`Sum`** of your selection—click either pill to copy the exact raw number to your clipboard.
-- **Export when ready:** Export your filtered view straight to `.csv` or `.xlsx`, or open any previously created `.duckdb` / `.parquet` dataset anytime via **Open DB...**.
+Designed for external/internal financial statement audits and massive General Ledger (`100M+` rows across hundreds of heterogeneous worksheets) analysis without requiring predefined column schemas or risking silent data modification.
 
 ---
 
-## Installing on a Windows Laptop
+## Key Capabilities
 
-Because `rustd` compiles native Rust code (including bundled DuckDB), you need Rust and a C/C++ build toolchain on the machine you build it on. Once built, the resulting `rustd.exe` is a standalone binary.
+### Lossless, Schema-Agnostic Excel Ingestion
+- **No predefined GL schema required:** Client headers such as `TRN_DT`, `TRN_REF_NO`, `AC_NO`, `AC_DESC`, `LCY_AMOUNT`, `USER_ID`, `AUTH_ID`, `EVENT` are imported **verbatim** in their exact original column order—never renamed, dropped, or forced into fixed GL fields.
+- **Robust header handling:**
+  - Structural auto-suggestion of the most likely header row below title/banner lines.
+  - Interactive preview and manual adjustment (`header_start_row..=header_end_row`, multi-row merged headers, or **Headerless / No Header Row** mode).
+  - Blank headers preserved as `[Blank]` with stable internal SQL identifiers (`col_0001..col_NNNN`).
+  - Duplicate headers preserved verbatim (`AMOUNT`, `AMOUNT`, ...) and tracked uniquely internally.
+  - Pre-header title/banner rows are **never discarded**; they remain accessible in Raw Sheet Mode (`_row_kind = 'pre_header'`).
+- **100% value & positional fidelity:**
+  - Preserves every worksheet, blank row gaps (`_excel_row`, `_is_blank_row`), blank columns, duplicate transactions, leading zeros (`"00101000"`), untrimmed spaces, full unrounded decimal strings (`-0.00`, large precision floats), 1900 & 1904 Excel dates/timestamps, invalid text-date strings, Excel errors (`#DIV/0!`, `#N/A`, `#REF!`), and cell formulas alongside cached values.
+- **Heterogeneous multi-workbook support:**
+  - Each worksheet remains an independent logical dataset (`v_sheet_XXXXXX` / `raw_sheet_XXXXXX`).
+  - Worksheets sharing an identical **ordered header sequence** (including blank and duplicate positions) can optionally be queried together via combined views (`v_combined_XXXX`).
+
+### 8-Step Clean & Import Workflow (Tab 1)
+1. **Select Excel Folder** containing `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, or `.ods` files.
+2. **Scan Workbook & Worksheet Structures** in parallel using bounded preview streaming.
+3. **Preview Detected Headers & Structures** (original headers, `[Blank]`, duplicates, merges, banner rows).
+4. **Correct Header Selection (Optional)** if a sheet has custom banner offsets, multi-row headers, or no header row.
+5. **Choose Output Format**: single-file `DuckDB` (staged via ZSTD Parquet) or persistent `Sharded Parquet` + DuckDB catalog with checkpoint resume.
+6. **Import All Original Data** with live 7-stage progress reporting (workbooks, sheets, rows/s, ETA, RSS memory, indeterminate indicator when row count is unknown) and safe cancellation.
+7. **Validate Completeness (Audit Reconciliation)** comparing source dimensions, row/column/cell counts, per-type counts (`_cell_types`), formulas, and deterministic sample spot-checks (`PASS`, `WARNING`, `FAIL`).
+8. **Open Grid View & Analysis** immediately with raw audit tables intact.
+
+### 2D Virtualized Mini-Excel Grid & Audit Analysis (Tab 2)
+- Fetches **only the visible row window and visible column slice** dynamically from DuckDB (`LIMIT/OFFSET` + projected `col_XXXX` slice)—handles tens/hundreds of millions of rows without loading datasets into RAM.
+- Exact original headers in original order, Excel row numbers (`_excel_row`), column resizing, server-side sorting, multi-column search, Excel-style per-column value/range/type filters, rectangular cell drag selection (`Count` & `Sum`), and unrounded **`Ctrl+C`** TSV copy.
+- **Formula & Cell Inspector Bar:** Displays Excel coordinate, internal ID, original header, cell data type (`Text`, `Number`, `Date/Time`, `Boolean`, `Excel Error`), stored formula expression (`shared_master`, `shared_ref`, `normal`), and dominant Excel number format.
+- **Read-Only SQL Analysis Drawer:** Run safe `SELECT` / `WITH` / `EXPLAIN` queries directly over any sheet or combined view (mutations rejected).
+- **Optional GL Role Views:** Optionally tag columns (`Debit`, `Credit`, `Posting Date`, etc.) to power derived GL views (`v_gl_analysis_sheet_*`) and KPI Debit/Credit balance strips without ever altering raw tables.
+- **Export:** Stream filtered/sorted views to **CSV**, **XLSX**, or **ZSTD Parquet**.
+
+---
+
+## Explicit Lossless Boundaries & Limitations
+
+`rustd` **never silently claims an import is lossless** if Excel features outside raw tabular values/formulas exist. Unsupported or partially represented features are explicitly recorded per worksheet and elevate reconciliation status from `PASS` to **`WARNING`**:
+
+- **OOXML Workbook/Sheet Features Flagged as `WARNING`:**
+  - `vba_macros` (`xl/vbaProject.bin`), `external_workbook_links`, `pivot_tables`, `charts`, `drawings` / `drawings_or_images`, `comments` / `legacy_comments_or_controls`, `conditional_formatting`, `data_validations`, `hyperlinks`, `rich_text_formatting` (runs flattened to plain text; phonetic ruby `<rPh>` excluded), `custom_xml`, `excel_tables_metadata`, `hidden_sheet(...)`, `shared_formula_slave` (expanded by A1 offset), `array_formula`, `data_table_formula`.
+- **Legacy / Binary Workbooks (`.xls`, `.xlsb`, `.ods`):** Parsed via `calamine` fallback and explicitly tagged `legacy_format_calamine_fallback` (`WARNING`), as exact raw `<v>` strings, formula strings, and style-level metadata are less granular than OOXML streaming.
+- **Corrupted Workbooks / Interrupted Runs:** Corrupted files are isolated and explicitly reported as `FAIL` with error context while diagnostic logs (`<output>_import.log`) are preserved. Cancelled runs delete temp staging `.duckdb` files atomically so partial imports never look complete.
+
+---
+
+## Installing & Building on Windows 11 (MSVC)
 
 ### Prerequisites
-
-1. **Git** — [git-scm.com](https://git-scm.com/downloads/win) (or `winget install Git.Git`)
-2. **Rust (rustup)** — [rustup.rs](https://rustup.rs/) (or `winget install Rustlang.Rustup`)
-3. **C/C++ Build Tools** (required to compile bundled DuckDB):
-   - **Recommended:** Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and check **"Desktop development with C++"**.
-   - *(Alternative: if you use the `x86_64-pc-windows-gnu` Rust target with MinGW/WinLibs instead of MSVC, make sure `gcc` and `g++` are on your `PATH`.)*
+1. **Git** (`winget install Git.Git`)
+2. **Rust (`rustup`)** (`winget install Rustlang.Rustup`) with `x86_64-pc-windows-msvc`
+3. **Visual Studio 2022 Build Tools** with **"Desktop development with C++"** (required to compile bundled DuckDB C++ engine)
 
 ### Build & Run
-
-Open PowerShell or Command Prompt and run:
-
 ```powershell
 git clone https://github.com/chhuneang/rustd.git
 cd rustd
 cargo build --release
-```
-
-> **Note:** The first release build takes a few minutes because it compiles DuckDB from source. Subsequent builds are much faster.
-
-Once it finishes, launch the app:
-
-```powershell
 .\target\release\rustd.exe
 ```
 
-If you want to run `rustd` from any terminal window without typing the full path, install it onto your `PATH`:
-
+### CLI Automation Modes
 ```powershell
-cargo install --path .
+# 1. Generate synthetic multi-schema GL workbooks (no confidential data)
+.\target\release\rustd.exe --generate-sample .\sample_xlsx 500
+
+# 2. Run headless lossless import into a single DuckDB database
+.\target\release\rustd.exe --import .\sample_xlsx .\audit_dataset.duckdb
+
+# 3. Run headless import into Sharded ZSTD Parquet + DuckDB catalog (recommended for 100M+ rows)
+.\target\release\rustd.exe --import .\sample_xlsx .\audit_sharded.duckdb --sharded
+
+# 4. Run progressive synthetic benchmarks up to 1,000,000 rows
+.\target\release\rustd.exe --benchmark 1000000
 ```
 
-### Updating Later
-
-Whenever you push new changes to GitHub, pull and rebuild on your work laptop:
-
-```powershell
-cd rustd
-git pull
-cargo build --release
-```
-
----
-
-## Quick Walkthrough
-
-1. **Try it with sample data (optional):**
-   If you want to test the app before using real client workbooks, generate synthetic GL `.xlsx` files right from the command line:
-   ```powershell
-   .\target\release\rustd.exe --generate-sample ./gl_test_xlsx 250
-   ```
-2. **Scan & map headers:**
-   Launch `rustd.exe`, stay on **1. Clean & Import**, select your `.xlsx` folder, and click **Scan Headers**. Check the detected column mappings and save a profile if you'll reuse that layout.
-3. **Clean & load:**
-   Click **Run Clean & Import** to generate your `.duckdb` dataset.
-4. **Analyze:**
-   Switch to **2. Grid View & Analysis** (or click **Open DB...** in the top-right to load an existing `.duckdb` or `.parquet` file). Filter, sort, drag-select cells, check live sums in the bottom bar, and copy or export what you need.
-
----
-
-## Tech Stack
-
-- **UI & Grid:** `eframe` / `egui` + `egui_extras`
-- **Excel Parsing & Export:** `calamine` (read), `rust_xlsxwriter` & `csv` (export)
-- **Parallelism:** `rayon`
-- **Storage & Query Engine:** `duckdb` (`bundled`) + Parquet
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the 3-layer storage schema and [BENCHMARKS.md](BENCHMARKS.md) for measured throughput and memory profiles.

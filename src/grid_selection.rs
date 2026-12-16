@@ -1,6 +1,6 @@
-use crate::schema::{sanitize_tsv_cell, GlRow, GridColumn};
+use crate::schema::{sanitize_tsv_cell, DynamicColumn, GridRow};
 
-/// Coordinate `(row, col)` inside the virtualized grid.
+/// Coordinate `(row, col)` inside the virtualized grid (`col` is index inside active visible/displayed columns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellCoord {
     pub row: usize,
@@ -24,7 +24,7 @@ pub struct GridSelection {
     pub is_dragging: bool,
 }
 
-/// Instant (`0ms`) summary statistics over the cached viewport cells inside `CellRange`.
+/// Instant summary statistics over selected cells (`Count`, `Numeric Count`, `Sum`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SelectionStats {
     pub count: usize,
@@ -66,7 +66,14 @@ impl GridSelection {
         self.is_dragging = false;
     }
 
-    pub fn move_by(&mut self, dr: isize, dc: isize, total_rows: usize, total_cols: usize, shift: bool) {
+    pub fn move_by(
+        &mut self,
+        dr: isize,
+        dc: isize,
+        total_rows: usize,
+        total_cols: usize,
+        shift: bool,
+    ) {
         if total_rows == 0 || total_cols == 0 {
             return;
         }
@@ -115,10 +122,13 @@ impl GridSelection {
 }
 
 /// Computes Excel-style `Count` and `Sum` immediately from the cached viewport slice.
+/// `col_slice_start` is the 0-based column index corresponding to `row.values[0]`.
 pub fn compute_selection_stats(
     range: CellRange,
     cache_offset: usize,
-    cached_rows: &[GlRow],
+    cached_rows: &[GridRow],
+    col_slice_start: usize,
+    cols: &[DynamicColumn],
 ) -> SelectionStats {
     let mut stats = SelectionStats::default();
     for r in range.r_min..=range.r_max {
@@ -130,13 +140,21 @@ pub fn compute_selection_stats(
             continue;
         };
         for c in range.c_min..=range.c_max {
-            let Some(&col) = GridColumn::ALL.get(c) else {
+            let Some(col_meta) = cols.get(c) else {
                 continue;
             };
-            if row.has_content(col) {
+            let Some(val_idx) = c.checked_sub(col_slice_start) else {
+                stats.has_uncached = true;
+                continue;
+            };
+            if val_idx >= row.values.len() {
+                stats.has_uncached = true;
+                continue;
+            }
+            if row.has_content(val_idx) {
                 stats.count += 1;
             }
-            if let Some(val) = row.numeric_value(col) {
+            if let Some(val) = row.numeric_value(val_idx, col_meta.col_pos) {
                 stats.numeric_count += 1;
                 stats.sum += val;
             }
@@ -145,11 +163,12 @@ pub fn compute_selection_stats(
     stats
 }
 
-/// Builds tab-separated text (`\t` columns, `\n` rows) preserving full raw numeric precision.
+/// Builds tab-separated text (`\t` columns, `\n` rows) preserving full raw numeric precision & leading zeros.
 pub fn build_selection_tsv(
     range: CellRange,
     cache_offset: usize,
-    cached_rows: &[GlRow],
+    cached_rows: &[GridRow],
+    col_slice_start: usize,
 ) -> String {
     let mut lines = Vec::with_capacity(range.r_max.saturating_sub(range.r_min) + 1);
     for r in range.r_min..=range.r_max {
@@ -161,9 +180,12 @@ pub fn build_selection_tsv(
         };
         let mut cells = Vec::with_capacity(range.c_max.saturating_sub(range.c_min) + 1);
         for c in range.c_min..=range.c_max {
-            if let Some(&col) = GridColumn::ALL.get(c) {
-                cells.push(sanitize_tsv_cell(&row.cell_raw(col)));
-            }
+            let val = c
+                .checked_sub(col_slice_start)
+                .and_then(|vi| row.values.get(vi))
+                .and_then(|opt| opt.as_deref())
+                .unwrap_or("");
+            cells.push(sanitize_tsv_cell(val));
         }
         lines.push(cells.join("\t"));
     }
@@ -173,52 +195,104 @@ pub fn build_selection_tsv(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_rows() -> Vec<GlRow> {
-        vec![
-            GlRow {
-                row_id: 1,
-                account_code: Some("101000".into()),
-                debit: Some(1250.5678),
-                credit: Some(0.0),
-                ..Default::default()
-            },
-            GlRow {
-                row_id: 2,
-                account_code: Some("400100".into()),
-                debit: Some(0.0),
-                credit: Some(250.125),
-                ..Default::default()
-            },
-        ]
-    }
+    use crate::schema::ColumnKind;
 
     #[test]
-    fn rectangular_drag_and_raw_tsv_precision() {
-        let rows = sample_rows();
+    fn rectangular_drag_and_full_precision_tsv() {
+        let cols = vec![
+            DynamicColumn {
+                col_pos: 0,
+                excel_letter: "A".into(),
+                internal_id: "col_0001".into(),
+                original_header: Some("AC_NO".into()),
+                display_header: "AC_NO".into(),
+                multi_header_parts: vec![],
+                is_blank_header: false,
+                is_duplicate_header: false,
+                duplicate_occurrence: 0,
+                inferred_kind: ColumnKind::Text,
+                dominant_num_fmt: None,
+                non_empty_count: 2,
+                numeric_count: 0,
+                optional_gl_role: None,
+            },
+            DynamicColumn {
+                col_pos: 1,
+                excel_letter: "B".into(),
+                internal_id: "col_0002".into(),
+                original_header: Some("AMOUNT".into()),
+                display_header: "AMOUNT".into(),
+                multi_header_parts: vec![],
+                is_blank_header: false,
+                is_duplicate_header: true,
+                duplicate_occurrence: 1,
+                inferred_kind: ColumnKind::Number,
+                dominant_num_fmt: None,
+                non_empty_count: 2,
+                numeric_count: 2,
+                optional_gl_role: None,
+            },
+            DynamicColumn {
+                col_pos: 2,
+                excel_letter: "C".into(),
+                internal_id: "col_0003".into(),
+                original_header: Some("AMOUNT".into()),
+                display_header: "AMOUNT".into(),
+                multi_header_parts: vec![],
+                is_blank_header: false,
+                is_duplicate_header: true,
+                duplicate_occurrence: 2,
+                inferred_kind: ColumnKind::Number,
+                dominant_num_fmt: None,
+                non_empty_count: 2,
+                numeric_count: 2,
+                optional_gl_role: None,
+            },
+        ];
+
+        let rows = vec![
+            GridRow {
+                row_id: 1,
+                excel_row: 2,
+                row_kind: "data".into(),
+                is_blank_row: false,
+                cell_types: "snn".into(),
+                source_workbook: None,
+                source_sheet: None,
+                values: vec![
+                    Some("001000".into()),
+                    Some("1250.567891234".into()),
+                    Some("0".into()),
+                ],
+            },
+            GridRow {
+                row_id: 2,
+                excel_row: 3,
+                row_kind: "data".into(),
+                is_blank_row: false,
+                cell_types: "snn".into(),
+                source_workbook: None,
+                source_sheet: None,
+                values: vec![
+                    Some("004000".into()),
+                    Some("0".into()),
+                    Some("250.125".into()),
+                ],
+            },
+        ];
+
         let mut sel = GridSelection::default();
-        // Drag backwards from (row 1, col 8 Credit) to (row 0, col 7 Debit)
-        sel.begin_selection(CellCoord { row: 1, col: 8 }, false);
-        sel.extend_drag(CellCoord { row: 0, col: 7 });
+        sel.begin_selection(CellCoord { row: 1, col: 2 }, false);
+        sel.extend_drag(CellCoord { row: 0, col: 0 });
         sel.end_drag();
 
         let range = sel.range().expect("range");
-        assert_eq!(
-            range,
-            CellRange {
-                r_min: 0,
-                r_max: 1,
-                c_min: 7,
-                c_max: 8
-            }
-        );
-
-        let stats = compute_selection_stats(range, 0, &rows);
-        assert_eq!(stats.count, 4);
+        let stats = compute_selection_stats(range, 0, &rows, 0, &cols);
+        assert_eq!(stats.count, 6);
         assert_eq!(stats.numeric_count, 4);
-        assert!((stats.sum - 1500.6928).abs() < 1e-9);
+        assert!((stats.sum - 1500.692891234).abs() < 1e-9);
 
-        let tsv = build_selection_tsv(range, 0, &rows);
-        assert_eq!(tsv, "1250.5678\t0\n0\t250.125");
+        let tsv = build_selection_tsv(range, 0, &rows, 0);
+        assert_eq!(tsv, "001000\t1250.567891234\t0\n004000\t0\t250.125");
     }
 }

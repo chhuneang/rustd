@@ -1,30 +1,41 @@
 use eframe::egui::{self, Align, Color32, Pos2, Rect, RichText, Stroke};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::cleaner::{parse_clean_date_str, parse_clean_number_str, DateParse, NumericParse};
 use crate::db::{
-    CellEdit, ColumnFilter, DistinctValueItem, GridFilter, SortSpec, SummaryStats,
+    ColumnFilter, DistinctValueItem, GridFilter, SortSpec, SqlAnalysisResult, SummaryStats,
 };
 use crate::grid_selection::{
     build_selection_tsv, compute_selection_stats, CellCoord, CellRange, GridSelection,
     SelectionStats,
 };
-use crate::schema::{format_count, format_money, format_raw_f64, GlRow, GridColumn};
+use crate::schema::{
+    format_count, format_money, format_raw_f64, ActiveDatasetTarget, CanonicalCol,
+    CellInspectorInfo, ColumnKind, DatasetCatalog, DynamicColumn, GridRow,
+};
 use crate::theme::{
     self, ACCENT, BG_APP, BG_ELEVATED, BG_ROW_HOVER, BG_ROW_STRIPE, BG_SURFACE, BORDER, DANGER,
     SUCCESS, TEXT_MUTED, TEXT_PRIMARY, WARNING,
 };
 use crate::worker::{DbWorker, WorkerRequest};
+use crate::xlsx_stream::CellType;
 
-const CACHE_WINDOW_SIZE: usize = 500;
-const PREFETCH_MARGIN: usize = 100;
+const CACHE_ROW_WINDOW: usize = 350;
+const PREFETCH_ROW_MARGIN: usize = 80;
+const COL_CACHE_WINDOW: usize = 36;
+const COL_PREFETCH_MARGIN: usize = 8;
+const PAGE_WINDOW_THRESHOLD: usize = 200_000;
+const PAGE_SIZE: usize = 100_000;
 const DEBOUNCE_MS: u128 = 150;
+const ROW_HEIGHT: f32 = 22.0;
+const HEADER_HEIGHT: f32 = 28.0;
+const ROW_NUM_COL_WIDTH: f32 = 76.0;
 
-/// State of the Excel-style column filter dropdown popover.
 struct FilterPopoverState {
-    col: GridColumn,
+    col_id: String,
+    display_name: String,
+    kind: ColumnKind,
     anchor: Pos2,
     request_id: u64,
     loading: bool,
@@ -43,13 +54,21 @@ struct FilterPopoverState {
     min_val: String,
     max_val: String,
     non_zero_only: bool,
+    cell_type_filter: Option<char>,
 }
 
 pub struct GridTabState {
     pub db_path: Option<PathBuf>,
     pub db_ready: bool,
-    pub db_is_writable: bool,
+    pub catalog: Option<DatasetCatalog>,
+    pub active_target: Option<ActiveDatasetTarget>,
+    pub raw_mode: bool,
     pub status_msg: String,
+
+    pub show_explorer: bool,
+    pub show_sql_drawer: bool,
+    pub show_gl_roles_drawer: bool,
+    pub show_search_cols_popup: bool,
 
     pub filter: GridFilter,
     pub sort: Option<SortSpec>,
@@ -60,27 +79,43 @@ pub struct GridTabState {
     pub summary: SummaryStats,
     pub summary_loading: bool,
 
+    pub page_offset: usize,
+    pub goto_row_input: String,
+
+    pub col_widths: Vec<f32>,
+    pub resizing_col: Option<(usize, f32, f32)>, // (col_idx, start_x, start_width)
+
     pub cache_offset: usize,
-    pub cached_rows: Vec<GlRow>,
-    pub in_flight_range: Option<(u64, usize, usize)>,
+    pub col_slice_start: usize,
+    pub col_slice_count: usize,
+    pub cached_rows: Vec<GridRow>,
+    pub in_flight_slice: Option<(u64, usize, usize, usize)>,
 
     pub selection: GridSelection,
     pub copied_range: Option<CellRange>,
     pub pending_scroll_to: Option<(usize, Option<Align>)>,
+    pub pending_vscroll_offset: Option<f32>,
     pub pending_hscroll_offset: Option<f32>,
     last_autoscroll: Instant,
 
-    /// Exact DuckDB stats for selections spanning outside the 500-row cache.
     remote_range_stats: Option<(u64, CellRange, SelectionStats)>,
     in_flight_range_stats: Option<(u64, CellRange)>,
 
-    /// Column filter popover & distinct value request tracking.
     popover: Option<FilterPopoverState>,
     distinct_req_seq: u64,
 
-    /// In-memory session overlay (used for read-only Parquet views and instant paste display).
-    session_overrides: HashMap<(i64, GridColumn), String>,
-    undo_stack: Vec<Vec<CellEdit>>,
+    inspector_req_seq: u64,
+    last_inspected_coord: Option<(usize, usize)>,
+    pub cell_inspector: Option<CellInspectorInfo>,
+
+    // SQL Analysis Drawer state
+    pub sql_input: String,
+    pub sql_req_seq: u64,
+    pub sql_running: bool,
+    pub sql_result: Option<Result<SqlAnalysisResult, String>>,
+
+    // Optional GL Roles draft map per internal_id
+    pub gl_role_draft: HashMap<String, Option<CanonicalCol>>,
 
     pub export_status: Option<(String, Option<PathBuf>)>,
     pub copy_flash: Option<(String, Instant)>,
@@ -91,8 +126,14 @@ impl Default for GridTabState {
         Self {
             db_path: None,
             db_ready: false,
-            db_is_writable: false,
-            status_msg: "No dataset loaded. Run Clean & Import or click Open DB...".into(),
+            catalog: None,
+            active_target: None,
+            raw_mode: false,
+            status_msg: "No dataset loaded. Run Import or click Open DB...".into(),
+            show_explorer: true,
+            show_sql_drawer: false,
+            show_gl_roles_drawer: false,
+            show_search_cols_popup: false,
             filter: GridFilter::default(),
             sort: None,
             filter_dirty_since: None,
@@ -100,20 +141,33 @@ impl Default for GridTabState {
             last_query_ms: 0.0,
             summary: SummaryStats::default(),
             summary_loading: false,
+            page_offset: 0,
+            goto_row_input: String::new(),
+            col_widths: Vec::new(),
+            resizing_col: None,
             cache_offset: 0,
+            col_slice_start: 0,
+            col_slice_count: COL_CACHE_WINDOW,
             cached_rows: Vec::new(),
-            in_flight_range: None,
+            in_flight_slice: None,
             selection: GridSelection::default(),
             copied_range: None,
             pending_scroll_to: None,
+            pending_vscroll_offset: None,
             pending_hscroll_offset: None,
             last_autoscroll: Instant::now(),
             remote_range_stats: None,
             in_flight_range_stats: None,
             popover: None,
             distinct_req_seq: 1,
-            session_overrides: HashMap::new(),
-            undo_stack: Vec::new(),
+            inspector_req_seq: 1,
+            last_inspected_coord: None,
+            cell_inspector: None,
+            sql_input: String::new(),
+            sql_req_seq: 1,
+            sql_running: false,
+            sql_result: None,
+            gl_role_draft: HashMap::new(),
             export_status: None,
             copy_flash: None,
         }
@@ -124,10 +178,11 @@ impl GridTabState {
     pub fn open_db(&mut self, worker: &DbWorker, path: PathBuf) {
         self.db_path = Some(path.clone());
         self.db_ready = false;
-        self.db_is_writable = false;
+        self.catalog = None;
+        self.active_target = None;
         self.popover = None;
-        self.session_overrides.clear();
-        self.undo_stack.clear();
+        self.cell_inspector = None;
+        self.last_inspected_coord = None;
         self.status_msg = format!("Opening {}...", path.display());
         self.clear_cache_and_selection();
         worker.send(WorkerRequest::OpenDb(path));
@@ -135,8 +190,10 @@ impl GridTabState {
 
     pub fn close_db(&mut self, worker: &DbWorker) {
         self.db_ready = false;
-        self.db_is_writable = false;
+        self.catalog = None;
+        self.active_target = None;
         self.popover = None;
+        self.cell_inspector = None;
         self.clear_cache_and_selection();
         worker.send(WorkerRequest::CloseDb);
     }
@@ -145,21 +202,165 @@ impl GridTabState {
         &mut self,
         worker: &DbWorker,
         path: PathBuf,
-        is_writable: bool,
-        result: Result<(), String>,
+        result: Result<DatasetCatalog, String>,
     ) {
         match result {
-            Ok(()) => {
+            Ok(cat) => {
                 self.db_path = Some(path.clone());
                 self.db_ready = true;
-                self.db_is_writable = is_writable;
-                self.status_msg = format!("Loaded: {}", path.display());
-                self.trigger_requery(worker);
+                let default_target = if let Some(first) = cat.sheets.first() {
+                    if cat.is_legacy_or_external {
+                        Some(ActiveDatasetTarget::ExternalTable {
+                            table_name: first.raw_table_name.clone(),
+                        })
+                    } else {
+                        Some(ActiveDatasetTarget::Sheet {
+                            sheet_id: first.sheet_id,
+                            raw_mode: self.raw_mode,
+                        })
+                    }
+                } else {
+                    None
+                };
+                self.catalog = Some(cat);
+                if let Some(target) = default_target {
+                    self.select_target(worker, target);
+                } else {
+                    self.status_msg = format!("Loaded empty dataset: {}", path.display());
+                }
             }
             Err(err) => {
                 self.db_ready = false;
-                self.db_is_writable = false;
+                self.catalog = None;
+                self.active_target = None;
                 self.status_msg = err;
+            }
+        }
+    }
+
+    pub fn on_optional_roles_updated(
+        &mut self,
+        worker: &DbWorker,
+        sheet_id: i64,
+        result: Result<DatasetCatalog, String>,
+    ) {
+        match result {
+            Ok(cat) => {
+                self.catalog = Some(cat);
+                self.sync_columns_and_draft_for_active();
+                self.trigger_requery(worker);
+                self.set_copy_flash(format!(
+                    "Updated optional GL analysis roles for sheet {sheet_id}"
+                ));
+            }
+            Err(err) => {
+                self.set_copy_flash(format!("Failed updating GL roles: {err}"));
+            }
+        }
+    }
+
+    fn select_target(&mut self, worker: &DbWorker, target: ActiveDatasetTarget) {
+        self.active_target = Some(target.clone());
+        self.filter = GridFilter::default();
+        self.sort = None;
+        self.page_offset = 0;
+        self.popover = None;
+        self.resizing_col = None;
+        self.cell_inspector = None;
+        self.last_inspected_coord = None;
+        self.col_slice_start = 0;
+        self.col_slice_count = COL_CACHE_WINDOW;
+        self.sync_columns_and_draft_for_active();
+
+        if self.sql_input.trim().is_empty() || self.sql_input.contains("FROM \"") {
+            let rel_name = self
+                .active_relation_name()
+                .unwrap_or_else(|| "v_sheet_000001".to_string());
+            self.sql_input = format!("SELECT * FROM \"{rel_name}\" LIMIT 100");
+        }
+        self.trigger_requery(worker);
+    }
+
+    fn sync_columns_and_draft_for_active(&mut self) {
+        let cols = self.active_columns();
+        self.col_widths = cols.iter().map(DynamicColumn::default_width).collect();
+        self.gl_role_draft.clear();
+        for c in &cols {
+            self.gl_role_draft
+                .insert(c.internal_id.clone(), c.optional_gl_role);
+        }
+    }
+
+    fn active_columns(&self) -> Vec<DynamicColumn> {
+        let (Some(cat), Some(target)) = (&self.catalog, &self.active_target) else {
+            return Vec::new();
+        };
+        match target {
+            ActiveDatasetTarget::Sheet { sheet_id, .. } => cat
+                .find_sheet(*sheet_id)
+                .map(|s| s.columns.clone())
+                .unwrap_or_default(),
+            ActiveDatasetTarget::CombinedGroup { group_id } => cat
+                .find_group(*group_id)
+                .map(|g| g.columns.clone())
+                .unwrap_or_default(),
+            ActiveDatasetTarget::ExternalTable { table_name } => cat
+                .sheets
+                .iter()
+                .find(|s| &s.raw_table_name == table_name)
+                .map(|s| s.columns.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn active_relation_name(&self) -> Option<String> {
+        let (cat, target) = (self.catalog.as_ref()?, self.active_target.as_ref()?);
+        match target {
+            ActiveDatasetTarget::Sheet { sheet_id, raw_mode } => {
+                cat.find_sheet(*sheet_id).map(|s| {
+                    if *raw_mode {
+                        s.raw_table_name.clone()
+                    } else {
+                        s.data_view_name.clone()
+                    }
+                })
+            }
+            ActiveDatasetTarget::CombinedGroup { group_id } => {
+                cat.find_group(*group_id).map(|g| g.view_name.clone())
+            }
+            ActiveDatasetTarget::ExternalTable { table_name } => Some(table_name.clone()),
+        }
+    }
+
+    fn active_title_and_status(&self) -> (String, Option<String>) {
+        let (Some(cat), Some(target)) = (&self.catalog, &self.active_target) else {
+            return ("(None)".to_string(), None);
+        };
+        match target {
+            ActiveDatasetTarget::Sheet { sheet_id, raw_mode } => {
+                if let Some(s) = cat.find_sheet(*sheet_id) {
+                    let mode_tag = if *raw_mode {
+                        "Raw Worksheet"
+                    } else {
+                        "Data Rows"
+                    };
+                    (
+                        format!("{} :: {} ({mode_tag})", s.workbook_name, s.sheet_name),
+                        Some(s.validation_status.clone()),
+                    )
+                } else {
+                    ("Sheet".to_string(), None)
+                }
+            }
+            ActiveDatasetTarget::CombinedGroup { group_id } => {
+                if let Some(g) = cat.find_group(*group_id) {
+                    (g.group_name.clone(), Some("COMBINED".to_string()))
+                } else {
+                    ("Combined View".to_string(), None)
+                }
+            }
+            ActiveDatasetTarget::ExternalTable { table_name } => {
+                (table_name.clone(), Some("EXTERNAL".to_string()))
             }
         }
     }
@@ -185,38 +386,35 @@ impl GridTabState {
         &mut self,
         query_id: u64,
         offset: usize,
+        col_slice_start: usize,
         elapsed_ms: f64,
-        mut rows: Vec<GlRow>,
+        rows: Vec<GridRow>,
         error: Option<String>,
     ) {
         if query_id != self.query_id {
             return;
         }
-        self.in_flight_range = None;
+        self.in_flight_slice = None;
         self.last_query_ms = elapsed_ms;
         if let Some(err) = error {
             self.status_msg = format!("Slice error: {err}");
             return;
         }
-        if !self.session_overrides.is_empty() {
-            for r in &mut rows {
-                apply_overlay_to_row(r, &self.session_overrides);
-            }
-        }
         self.cache_offset = offset;
+        self.col_slice_start = col_slice_start;
         self.cached_rows = rows;
     }
 
     pub fn on_distinct_ready(
         &mut self,
         request_id: u64,
-        col: GridColumn,
+        col_id: String,
         result: Result<Vec<DistinctValueItem>, String>,
     ) {
         let Some(pop) = &mut self.popover else {
             return;
         };
-        if pop.request_id != request_id || pop.col != col {
+        if pop.request_id != request_id || pop.col_id != col_id {
             return;
         }
         pop.loading = false;
@@ -229,9 +427,7 @@ impl GridTabState {
                 pop.items = items;
                 pop.error = None;
             }
-            Err(e) => {
-                pop.error = Some(e);
-            }
+            Err(e) => pop.error = Some(e),
         }
     }
 
@@ -250,97 +446,91 @@ impl GridTabState {
         }
     }
 
-    pub fn on_edits_applied(
+    pub fn on_cell_inspector_ready(
         &mut self,
-        worker: &DbWorker,
-        count: usize,
-        is_undo: bool,
-        result: Result<(), String>,
+        request_id: u64,
+        result: Result<CellInspectorInfo, String>,
     ) {
-        match result {
-            Ok(()) => {
-                let verb = if is_undo { "Undid" } else { "Pasted" };
-                self.set_copy_flash(format!("{verb} {count} cell(s) (saved to DuckDB)"));
-                self.refresh_keep_selection(worker);
-            }
-            Err(e) => {
-                self.set_copy_flash(format!("Paste failed: {e}"));
-                self.refresh_keep_selection(worker);
-            }
+        if request_id != self.inspector_req_seq {
+            return;
+        }
+        if let Ok(info) = result {
+            self.cell_inspector = Some(info);
         }
     }
 
-    pub fn on_export_done(&mut self, kind: &'static str, path: PathBuf, result: Result<String, String>) {
+    pub fn on_sql_analysis_ready(
+        &mut self,
+        request_id: u64,
+        result: Result<SqlAnalysisResult, String>,
+    ) {
+        if request_id != self.sql_req_seq {
+            return;
+        }
+        self.sql_running = false;
+        self.sql_result = Some(result);
+    }
+
+    pub fn on_export_done(
+        &mut self,
+        kind: &'static str,
+        path: PathBuf,
+        result: Result<String, String>,
+    ) {
         match result {
-            Ok(msg) => {
-                self.export_status = Some((msg, Some(path)));
-            }
-            Err(err) => {
-                self.export_status = Some((format!("{kind} export failed: {err}"), None));
-            }
+            Ok(msg) => self.export_status = Some((msg, Some(path))),
+            Err(err) => self.export_status = Some((format!("{kind} export failed: {err}"), None)),
         }
     }
 
     fn clear_cache_and_selection(&mut self) {
         self.cache_offset = 0;
         self.cached_rows.clear();
-        self.in_flight_range = None;
+        self.in_flight_slice = None;
         self.selection.clear();
         self.copied_range = None;
         self.remote_range_stats = None;
         self.in_flight_range_stats = None;
+        self.cell_inspector = None;
+        self.last_inspected_coord = None;
     }
 
     pub fn trigger_requery(&mut self, worker: &DbWorker) {
+        let Some(target) = self.active_target.clone() else {
+            return;
+        };
         if !self.db_ready {
             return;
         }
         self.query_id = self.query_id.wrapping_add(1);
         self.filter_dirty_since = None;
         self.summary_loading = true;
+        self.page_offset = 0;
         self.clear_cache_and_selection();
 
         worker.send(WorkerRequest::QuerySummary {
             query_id: self.query_id,
+            target: target.clone(),
             filter: self.filter.clone(),
         });
-        self.in_flight_range = Some((self.query_id, 0, CACHE_WINDOW_SIZE));
+        let cs = self.col_slice_start;
+        let cc = self.col_slice_count.max(COL_CACHE_WINDOW);
+        self.in_flight_slice = Some((self.query_id, 0, cs, cc));
         worker.send(WorkerRequest::QuerySlice {
             query_id: self.query_id,
+            target,
+            col_slice_start: cs,
+            col_slice_count: cc,
             filter: self.filter.clone(),
-            sort: self.sort,
+            sort: self.sort.clone(),
             offset: 0,
-            limit: CACHE_WINDOW_SIZE,
+            limit: CACHE_ROW_WINDOW,
         });
     }
 
-    /// Re-fetches summary and current viewport window after paste/undo without wiping selection.
-    fn refresh_keep_selection(&mut self, worker: &DbWorker) {
-        if !self.db_ready {
-            return;
-        }
-        self.query_id = self.query_id.wrapping_add(1);
-        self.summary_loading = true;
-        self.remote_range_stats = None;
-        self.in_flight_range_stats = None;
-
-        worker.send(WorkerRequest::QuerySummary {
-            query_id: self.query_id,
-            filter: self.filter.clone(),
-        });
-        let offset = self.cache_offset;
-        self.in_flight_range = Some((self.query_id, offset, CACHE_WINDOW_SIZE));
-        worker.send(WorkerRequest::QuerySlice {
-            query_id: self.query_id,
-            filter: self.filter.clone(),
-            sort: self.sort,
-            offset,
-            limit: CACHE_WINDOW_SIZE,
-        });
-    }
-
-    fn cached_row_at(&self, idx: usize) -> Option<&GlRow> {
-        idx.checked_sub(self.cache_offset)
+    fn cached_row_at(&self, global_row_idx: usize) -> Option<&GridRow> {
+        global_row_idx
+            .checked_sub(self.cache_offset)
             .and_then(|rel| self.cached_rows.get(rel))
     }
 
@@ -348,7 +538,6 @@ impl GridTabState {
         self.copy_flash = Some((msg, Instant::now()));
     }
 
-    /// Renders the full-width mini-Excel Grid View.
     pub fn ui(&mut self, ctx: &egui::Context, worker: &DbWorker) {
         if let Some(since) = self.filter_dirty_since {
             if since.elapsed().as_millis() >= DEBOUNCE_MS {
@@ -366,10 +555,11 @@ impl GridTabState {
             }
         }
 
-        // Compute live selection stats (0ms from cache, or exact DuckDB query for huge ranges)
-        let sel_stats = self.resolve_selection_stats(worker);
+        let cols = self.active_columns();
+        let sel_stats = self.resolve_selection_stats(worker, &cols);
+        self.maybe_update_cell_inspector(worker, &cols);
 
-        // Excel-style Bottom Status Bar (~30px, full window width)
+        // Bottom Excel-style status bar
         egui::TopBottomPanel::bottom("grid_status_bar")
             .exact_height(30.0)
             .frame(
@@ -380,7 +570,22 @@ impl GridTabState {
             )
             .show(ctx, |ui| self.render_status_bar(ui, ctx, sel_stats));
 
-        // CentralPanel: KPI + Action Strip -> Quick Search & Filter Chips -> Full-width Virtual Grid
+        // Left collapsible Dataset Explorer
+        if self.show_explorer && self.db_ready {
+            egui::SidePanel::left("dataset_explorer_panel")
+                .default_width(250.0)
+                .min_width(190.0)
+                .max_width(380.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(ctx, |ui| self.render_dataset_explorer(ui, worker));
+        }
+
+        // Main Central Panel
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -388,10 +593,10 @@ impl GridTabState {
                     .inner_margin(egui::Margin::same(10)),
             )
             .show(ctx, |ui| {
-                self.render_kpi_and_action_strip(ui, ctx, worker);
+                self.render_kpi_and_action_strip(ui, ctx, worker, &cols);
                 ui.add_space(6.0);
-                self.render_quick_filter_strip(ui, worker);
-                ui.add_space(6.0);
+                self.render_quick_filter_strip(ui, worker, &cols);
+                ui.add_space(4.0);
 
                 if !self.db_ready {
                     ui.centered_and_justified(|ui| {
@@ -400,22 +605,158 @@ impl GridTabState {
                     return;
                 }
 
-                if self.popover.is_none() {
-                    self.handle_keyboard_shortcuts(ctx, worker);
+                if self.show_gl_roles_drawer {
+                    self.render_optional_gl_roles_drawer(ui, worker, &cols);
+                    ui.add_space(4.0);
                 }
-                self.render_virtual_grid(ui, ctx, worker);
+
+                if self.show_sql_drawer {
+                    self.render_sql_analysis_drawer(ui, ctx, worker);
+                    ui.add_space(4.0);
+                }
+
+                self.render_cell_inspector_bar(ui);
+                ui.add_space(4.0);
+
+                if self.popover.is_none() && !self.show_sql_drawer {
+                    self.handle_keyboard_shortcuts(ctx, &cols);
+                }
+                self.render_virtual_grid(ui, ctx, worker, &cols);
             });
 
-        // Render anchored Excel-style column filter dropdown popover (foreground overlay)
         self.render_filter_popover(ctx, worker);
+    }
+
+    fn render_dataset_explorer(&mut self, ui: &mut egui::Ui, worker: &DbWorker) {
+        let Some(cat) = self.catalog.clone() else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.strong("Dataset Explorer");
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                theme::validation_badge(ui, &cat.import_status);
+            });
+        });
+        ui.separator();
+
+        if !cat.is_legacy_or_external {
+            let mut rm = self.raw_mode;
+            ui.horizontal(|ui| {
+                if ui.selectable_label(!rm, "Data Rows").clicked() {
+                    rm = false;
+                }
+                if ui.selectable_label(rm, "Full Raw Sheet").clicked() {
+                    rm = true;
+                }
+            });
+            if rm != self.raw_mode {
+                self.raw_mode = rm;
+                if let Some(ActiveDatasetTarget::Sheet { sheet_id, .. }) = self.active_target {
+                    self.select_target(
+                        worker,
+                        ActiveDatasetTarget::Sheet {
+                            sheet_id,
+                            raw_mode: rm,
+                        },
+                    );
+                }
+            }
+            ui.add_space(4.0);
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("explorer_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("Worksheets ({})", cat.sheets.len()))
+                        .color(TEXT_MUTED)
+                        .size(11.5)
+                        .strong(),
+                );
+                for s in &cat.sheets {
+                    let target = if cat.is_legacy_or_external {
+                        ActiveDatasetTarget::ExternalTable {
+                            table_name: s.raw_table_name.clone(),
+                        }
+                    } else {
+                        ActiveDatasetTarget::Sheet {
+                            sheet_id: s.sheet_id,
+                            raw_mode: self.raw_mode,
+                        }
+                    };
+                    let selected = self.active_target.as_ref() == Some(&target);
+                    let row_cnt = if self.raw_mode {
+                        s.observed_rows
+                    } else {
+                        s.data_rows
+                    };
+                    let lbl = format!(
+                        "{} :: {}\n{} rows • {} cols • [{}]",
+                        s.workbook_name,
+                        s.sheet_name,
+                        format_count(row_cnt as i64),
+                        s.column_count,
+                        s.validation_status
+                    );
+                    let col = if s.validation_status == "FAIL" {
+                        DANGER
+                    } else if s.validation_status == "WARNING" {
+                        WARNING
+                    } else if selected {
+                        Color32::WHITE
+                    } else {
+                        TEXT_PRIMARY
+                    };
+                    if ui
+                        .selectable_label(selected, RichText::new(lbl).color(col).size(11.5))
+                        .clicked()
+                    {
+                        self.select_target(worker, target);
+                    }
+                }
+
+                if !cat.schema_groups.is_empty() {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "Optional Combined Schemas ({})",
+                            cat.schema_groups.len()
+                        ))
+                        .color(ACCENT)
+                        .size(11.5)
+                        .strong(),
+                    );
+                    for g in &cat.schema_groups {
+                        let target = ActiveDatasetTarget::CombinedGroup {
+                            group_id: g.group_id,
+                        };
+                        let selected = self.active_target.as_ref() == Some(&target);
+                        if ui
+                            .selectable_label(selected, RichText::new(&g.group_name).size(11.5))
+                            .clicked()
+                        {
+                            self.select_target(worker, target);
+                        }
+                    }
+                }
+            });
     }
 
     fn resolve_selection_stats(
         &mut self,
         worker: &DbWorker,
+        cols: &[DynamicColumn],
     ) -> Option<(CellRange, SelectionStats, bool)> {
         let range = self.selection.range()?;
-        let cached = compute_selection_stats(range, self.cache_offset, &self.cached_rows);
+        let cached = compute_selection_stats(
+            range,
+            self.cache_offset,
+            &self.cached_rows,
+            self.col_slice_start,
+            cols,
+        );
         if !cached.has_uncached {
             return Some((range, cached, false));
         }
@@ -427,21 +768,60 @@ impl GridTabState {
         }
 
         if !self.selection.is_dragging {
-            let already_in_flight = self
+            let already = self
                 .in_flight_range_stats
                 .is_some_and(|(qid, r)| qid == self.query_id && r == range);
-            if !already_in_flight && self.db_ready {
-                self.in_flight_range_stats = Some((self.query_id, range));
-                worker.send(WorkerRequest::QueryRangeStats {
-                    query_id: self.query_id,
-                    range,
-                    filter: self.filter.clone(),
-                    sort: self.sort,
-                });
+            if !already && self.db_ready {
+                if let Some(target) = self.active_target.clone() {
+                    self.in_flight_range_stats = Some((self.query_id, range));
+                    worker.send(WorkerRequest::QueryRangeStats {
+                        query_id: self.query_id,
+                        target,
+                        range,
+                        filter: self.filter.clone(),
+                        sort: self.sort.clone(),
+                    });
+                }
             }
         }
 
         Some((range, cached, true))
+    }
+
+    fn maybe_update_cell_inspector(&mut self, worker: &DbWorker, cols: &[DynamicColumn]) {
+        let Some(coord) = self.selection.anchor else {
+            return;
+        };
+        if self.last_inspected_coord == Some((coord.row, coord.col)) {
+            return;
+        }
+        let (excel_row, raw_val_cloned, cell_types_cloned) = {
+            let Some(row) = self.cached_row_at(coord.row) else {
+                return;
+            };
+            let Some(val_idx) = coord.col.checked_sub(self.col_slice_start) else {
+                return;
+            };
+            let Some(raw_opt) = row.values.get(val_idx) else {
+                return;
+            };
+            (row.excel_row, raw_opt.clone(), row.cell_types.clone())
+        };
+        let Some(col_meta) = cols.get(coord.col).cloned() else {
+            return;
+        };
+        self.last_inspected_coord = Some((coord.row, coord.col));
+        self.inspector_req_seq = self.inspector_req_seq.wrapping_add(1);
+        if let Some(target) = self.active_target.clone() {
+            worker.send(WorkerRequest::QueryCellInspector {
+                request_id: self.inspector_req_seq,
+                target,
+                excel_row,
+                col: col_meta,
+                raw_value: raw_val_cloned,
+                cell_types: cell_types_cloned,
+            });
+        }
     }
 
     fn render_kpi_and_action_strip(
@@ -449,7 +829,9 @@ impl GridTabState {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         worker: &DbWorker,
+        cols: &[DynamicColumn],
     ) {
+        let (title, badge) = self.active_title_and_status();
         ui.horizontal_wrapped(|ui| {
             theme::kpi_card(
                 ui,
@@ -457,62 +839,101 @@ impl GridTabState {
                 &format_count(self.summary.row_count),
                 TEXT_PRIMARY,
             );
-            theme::kpi_card(
-                ui,
-                "SUM(Debit)",
-                &format_money(self.summary.sum_debit),
-                TEXT_PRIMARY,
-            );
-            theme::kpi_card(
-                ui,
-                "SUM(Credit)",
-                &format_money(self.summary.sum_credit),
-                TEXT_PRIMARY,
-            );
-            let balanced = self.summary.net.abs() < 0.005;
-            theme::kpi_card(
-                ui,
-                "Net (Dr - Cr)",
-                &format_money(self.summary.net),
-                if balanced { SUCCESS } else { WARNING },
-            );
+            theme::kpi_card(ui, "Columns", &cols.len().to_string(), TEXT_PRIMARY);
 
+            if let Some(gl) = self.summary.optional_gl_totals {
+                theme::kpi_card(ui, "SUM(Debit)", &format_money(gl.sum_debit), TEXT_PRIMARY);
+                theme::kpi_card(
+                    ui,
+                    "SUM(Credit)",
+                    &format_money(gl.sum_credit),
+                    TEXT_PRIMARY,
+                );
+                let bal = gl.net.abs() < 0.005;
+                theme::kpi_card(
+                    ui,
+                    "Net (Dr-Cr)",
+                    &format_money(gl.net),
+                    if bal { SUCCESS } else { WARNING },
+                );
+            }
+
+            if let Some(b) = badge {
+                theme::validation_badge(ui, &b);
+            }
+            ui.label(RichText::new(title).strong().size(13.0));
             if self.summary_loading {
                 ui.spinner();
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.toggle_value(&mut self.show_explorer, "Explorer");
+                ui.toggle_value(&mut self.show_sql_drawer, "SQL Analysis");
+                if self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| !c.is_legacy_or_external)
+                    && matches!(self.active_target, Some(ActiveDatasetTarget::Sheet { .. }))
+                {
+                    ui.toggle_value(&mut self.show_gl_roles_drawer, "GL Roles (Opt)");
+                }
+
                 if ui
-                    .add_enabled(self.db_ready, egui::Button::new("Export XLSX..."))
+                    .add_enabled(self.db_ready, egui::Button::new("Export Parquet..."))
                     .clicked()
                 {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Excel Workbook", &["xlsx"])
-                        .set_file_name("gl_filtered.xlsx")
-                        .save_file()
-                    {
-                        self.export_status = Some(("Saving XLSX to device...".into(), None));
-                        worker.send(WorkerRequest::ExportXlsx {
+                    if let (Some(target), Some(path)) = (
+                        self.active_target.clone(),
+                        rfd::FileDialog::new()
+                            .add_filter("Parquet", &["parquet"])
+                            .set_file_name("rustd_export.parquet")
+                            .save_file(),
+                    ) {
+                        self.export_status = Some(("Exporting Parquet...".into(), None));
+                        worker.send(WorkerRequest::ExportParquet {
+                            target,
                             filter: self.filter.clone(),
-                            sort: self.sort,
+                            sort: self.sort.clone(),
                             path,
                         });
                     }
                 }
-
+                if ui
+                    .add_enabled(self.db_ready, egui::Button::new("Export XLSX..."))
+                    .clicked()
+                {
+                    if let (Some(target), Some(path)) = (
+                        self.active_target.clone(),
+                        rfd::FileDialog::new()
+                            .add_filter("Excel Workbook", &["xlsx"])
+                            .set_file_name("rustd_export.xlsx")
+                            .save_file(),
+                    ) {
+                        self.export_status = Some(("Exporting XLSX...".into(), None));
+                        worker.send(WorkerRequest::ExportXlsx {
+                            target,
+                            filter: self.filter.clone(),
+                            sort: self.sort.clone(),
+                            path,
+                        });
+                    }
+                }
                 if ui
                     .add_enabled(self.db_ready, egui::Button::new("Export CSV..."))
                     .clicked()
                 {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("CSV", &["csv"])
-                        .set_file_name("gl_filtered.csv")
-                        .save_file()
-                    {
-                        self.export_status = Some(("Saving CSV to device...".into(), None));
+                    if let (Some(target), Some(path)) = (
+                        self.active_target.clone(),
+                        rfd::FileDialog::new()
+                            .add_filter("CSV", &["csv"])
+                            .set_file_name("rustd_export.csv")
+                            .save_file(),
+                    ) {
+                        self.export_status = Some(("Exporting CSV...".into(), None));
                         worker.send(WorkerRequest::ExportCsv {
+                            target,
                             filter: self.filter.clone(),
-                            sort: self.sort,
+                            sort: self.sort.clone(),
                             path,
                         });
                     }
@@ -525,20 +946,11 @@ impl GridTabState {
                 {
                     self.copy_selection_tsv(ctx);
                 }
-                if ui
-                    .add_enabled(has_sel && self.db_ready, egui::Button::new("Paste (Ctrl+V)"))
-                    .clicked()
-                {
-                    self.paste_from_clipboard(worker);
-                }
-                if !self.undo_stack.is_empty() && ui.button("Undo (Ctrl+Z)").clicked() {
-                    self.undo_last_paste(worker);
-                }
             });
         });
 
         if let Some((msg, path_opt)) = &self.export_status {
-            ui.add_space(4.0);
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
                 let col = if path_opt.is_some() {
                     SUCCESS
@@ -546,81 +958,389 @@ impl GridTabState {
                     TEXT_MUTED
                 };
                 ui.label(RichText::new(msg).color(col).size(12.0));
-                if let Some(path) = path_opt {
-                    if ui.small_button("Open Folder").clicked() {
-                        reveal_in_explorer(path);
-                    }
-                }
             });
         }
     }
 
-    fn render_quick_filter_strip(&mut self, ui: &mut egui::Ui, worker: &DbWorker) {
-        let mut clear_cols: Vec<GridColumn> = Vec::new();
+    fn render_quick_filter_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        worker: &DbWorker,
+        cols: &[DynamicColumn],
+    ) {
+        let mut clear_cols: Vec<String> = Vec::new();
         let mut clear_all = false;
+        let mut jump_to: Option<usize> = None;
 
         egui::Frame::new()
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(egui::CornerRadius::same(4))
+            .corner_radius(4)
             .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Quick Search:").color(TEXT_MUTED).size(12.0));
+                    ui.label(RichText::new("Search:").color(TEXT_MUTED).size(12.0));
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut self.filter.quick_search)
-                                .hint_text("Search account, memo, JE, currency, file...")
-                                .desired_width(240.0),
+                                .hint_text("Search text across columns...")
+                                .desired_width(210.0),
                         )
                         .changed()
                     {
                         self.filter_dirty_since = Some(Instant::now());
                     }
 
-                    for &col in &GridColumn::ALL {
-                        if let Some(cf) = self.filter.columns.get(&col) {
+                    let scope_label = if self.filter.search_columns.is_empty() {
+                        "In: All Columns".to_string()
+                    } else {
+                        format!("In: {} Col(s)", self.filter.search_columns.len())
+                    };
+                    if ui.button(scope_label).clicked() {
+                        self.show_search_cols_popup = !self.show_search_cols_popup;
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("Go to Row:").color(TEXT_MUTED).size(12.0));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.goto_row_input)
+                            .hint_text("Row #")
+                            .desired_width(75.0),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Go").clicked() || enter {
+                        if let Ok(r1) = self.goto_row_input.trim().replace(',', "").parse::<usize>()
+                        {
+                            if r1 >= 1 {
+                                jump_to = Some(r1 - 1);
+                            }
+                        }
+                    }
+
+                    for col in cols {
+                        if let Some(cf) = self.filter.columns.get(&col.internal_id) {
                             if !cf.is_empty() {
                                 let chip_text =
-                                    format!("{}: {}  [x]", col.display_name(), cf.summary_badge());
+                                    format!("{}: {} [x]", col.display_header, cf.summary_badge());
                                 let chip = egui::Button::new(
                                     RichText::new(chip_text).color(ACCENT).size(11.5).strong(),
                                 )
                                 .fill(ACCENT.gamma_multiply(0.16))
                                 .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.5)));
                                 if ui.add(chip).clicked() {
-                                    clear_cols.push(col);
+                                    clear_cols.push(col.internal_id.clone());
                                 }
                             }
                         }
                     }
 
-                    if !self.filter.is_empty() && ui.small_button("Clear All Filters").clicked() {
+                    if !self.filter.is_empty() && ui.small_button("Clear Filters").clicked() {
                         clear_all = true;
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Click any column filter icon to filter | Drag cells to select",
-                            )
-                            .color(TEXT_MUTED)
-                            .size(11.5),
-                        );
-                    });
                 });
             });
+
+        if self.show_search_cols_popup && !cols.is_empty() {
+            egui::Frame::new()
+                .fill(BG_ELEVATED)
+                .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.5)))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Search Columns:");
+                        if ui.small_button("All").clicked() {
+                            self.filter.search_columns.clear();
+                            if !self.filter.quick_search.trim().is_empty() {
+                                self.filter_dirty_since = Some(Instant::now());
+                            }
+                        }
+                        for c in cols {
+                            let mut checked = self.filter.search_columns.contains(&c.internal_id);
+                            if ui
+                                .checkbox(
+                                    &mut checked,
+                                    format!("{} ({})", c.display_header, c.excel_letter),
+                                )
+                                .changed()
+                            {
+                                if checked {
+                                    self.filter.search_columns.push(c.internal_id.clone());
+                                } else {
+                                    self.filter.search_columns.retain(|id| id != &c.internal_id);
+                                }
+                                if !self.filter.quick_search.trim().is_empty() {
+                                    self.filter_dirty_since = Some(Instant::now());
+                                }
+                            }
+                        }
+                        if ui.small_button("Done").clicked() {
+                            self.show_search_cols_popup = false;
+                        }
+                    });
+                });
+        }
+
+        if let Some(target_idx) = jump_to {
+            let total = self.summary.row_count.max(0) as usize;
+            if total > 0 {
+                let clamped = target_idx.min(total - 1);
+                if total > PAGE_WINDOW_THRESHOLD {
+                    self.page_offset = (clamped / PAGE_SIZE) * PAGE_SIZE;
+                } else {
+                    self.page_offset = 0;
+                }
+                let local = clamped.saturating_sub(self.page_offset);
+                self.pending_vscroll_offset = Some(local as f32 * ROW_HEIGHT);
+                self.selection.begin_selection(
+                    CellCoord {
+                        row: clamped,
+                        col: self.selection.anchor.map(|a| a.col).unwrap_or(0),
+                    },
+                    false,
+                );
+                self.selection.end_drag();
+            }
+        }
 
         if clear_all {
             self.filter = GridFilter::default();
             self.popover = None;
             self.trigger_requery(worker);
         } else if !clear_cols.is_empty() {
-            for c in clear_cols {
-                self.filter.clear_column(c);
+            for cid in clear_cols {
+                self.filter.clear_column(&cid);
             }
             self.trigger_requery(worker);
         }
+    }
+
+    fn render_cell_inspector_bar(&self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(info) = &self.cell_inspector {
+                        theme::pill_badge(
+                            ui,
+                            &info.excel_coord,
+                            ACCENT.gamma_multiply(0.20),
+                            ACCENT,
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} [{}]",
+                                info.display_header, info.internal_id
+                            ))
+                            .color(TEXT_MUTED)
+                            .size(11.5),
+                        );
+                        theme::pill_badge(
+                            ui,
+                            &info.cell_type_label,
+                            BG_ELEVATED,
+                            TEXT_PRIMARY,
+                        );
+                        ui.separator();
+                        if let Some(expr) = &info.formula_expr {
+                            let kind = info.formula_kind.as_deref().unwrap_or("normal");
+                            ui.label(
+                                RichText::new(format!("fx ({kind}): ={expr}"))
+                                    .color(SUCCESS)
+                                    .monospace()
+                                    .size(12.0),
+                            );
+                            ui.separator();
+                        }
+                        let raw_txt = info.raw_value.as_deref().unwrap_or("[Empty]");
+                        ui.label(
+                            RichText::new(raw_txt.replace(['\r', '\n'], " ↵ "))
+                                .monospace()
+                                .color(TEXT_PRIMARY)
+                                .size(12.0),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Formula & Cell Inspector: Click any cell to inspect exact raw value, cell type, and Excel formula.")
+                                .color(TEXT_MUTED)
+                                .size(11.5),
+                        );
+                    }
+                });
+            });
+    }
+
+    fn render_optional_gl_roles_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        worker: &DbWorker,
+        cols: &[DynamicColumn],
+    ) {
+        let Some(ActiveDatasetTarget::Sheet { sheet_id, .. }) = self.active_target else {
+            return;
+        };
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Optional GL Analysis Roles (Derived View Only — Raw Data Unchanged)");
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Apply Optional Roles").clicked() {
+                        let roles: Vec<(String, Option<CanonicalCol>)> = cols
+                            .iter()
+                            .map(|c| {
+                                (
+                                    c.internal_id.clone(),
+                                    self.gl_role_draft.get(&c.internal_id).copied().flatten(),
+                                )
+                            })
+                            .collect();
+                        worker.send(WorkerRequest::UpdateOptionalGlRoles { sheet_id, roles });
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("gl_roles_drawer_h")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for c in cols {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&c.display_header).size(11.0).strong());
+                                let cur = self.gl_role_draft.get(&c.internal_id).copied().flatten();
+                                let cur_lbl = cur.map(|r| r.sql_name()).unwrap_or("(none)");
+                                egui::ComboBox::from_id_salt(("grid_gl_role", &c.internal_id))
+                                    .selected_text(cur_lbl)
+                                    .width(115.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(cur.is_none(), "(none)").clicked() {
+                                            self.gl_role_draft.insert(c.internal_id.clone(), None);
+                                        }
+                                        for r in CanonicalCol::ALL {
+                                            if ui
+                                                .selectable_label(cur == Some(r), r.sql_name())
+                                                .clicked()
+                                            {
+                                                self.gl_role_draft
+                                                    .insert(c.internal_id.clone(), Some(r));
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                    });
+                });
+        });
+    }
+
+    fn render_sql_analysis_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        worker: &DbWorker,
+    ) {
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Read-Only DuckDB SQL Analysis");
+                ui.label(
+                    RichText::new("(Raw tables are read-only; mutating SQL is blocked)")
+                        .color(TEXT_MUTED)
+                        .size(11.5),
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!self.sql_running, theme::primary_button("Run SQL"))
+                        .clicked()
+                    {
+                        self.sql_req_seq = self.sql_req_seq.wrapping_add(1);
+                        self.sql_running = true;
+                        worker.send(WorkerRequest::RunSqlAnalysis {
+                            request_id: self.sql_req_seq,
+                            sql: self.sql_input.clone(),
+                        });
+                    }
+                    if self.sql_running {
+                        ui.spinner();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut self.sql_input)
+                    .code_editor()
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+
+            let mut copied_sql = false;
+            if let Some(res) = &self.sql_result {
+                ui.add_space(4.0);
+                match res {
+                    Ok(sql_res) => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} row(s){} in {:.1}ms",
+                                    sql_res.rows.len(),
+                                    if sql_res.truncated {
+                                        " (capped at 1,000)"
+                                    } else {
+                                        ""
+                                    },
+                                    sql_res.elapsed_ms
+                                ))
+                                .color(SUCCESS)
+                                .size(11.5),
+                            );
+                            if ui.small_button("Copy Result TSV").clicked() {
+                                let mut lines = vec![sql_res.columns.join("\t")];
+                                for r in &sql_res.rows {
+                                    lines.push(
+                                        r.iter()
+                                            .map(|v| v.as_deref().unwrap_or(""))
+                                            .collect::<Vec<_>>()
+                                            .join("\t"),
+                                    );
+                                }
+                                ctx.copy_text(lines.join("\n"));
+                                copied_sql = true;
+                            }
+                        });
+                        egui::ScrollArea::both()
+                            .id_salt("sql_res_scroll")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                egui::Grid::new("sql_res_tbl")
+                                    .striped(true)
+                                    .spacing([12.0, 3.0])
+                                    .show(ui, |ui| {
+                                        for h in &sql_res.columns {
+                                            ui.strong(h);
+                                        }
+                                        ui.end_row();
+                                        for r in &sql_res.rows {
+                                            for cell in r {
+                                                ui.label(
+                                                    RichText::new(cell.as_deref().unwrap_or(""))
+                                                        .monospace()
+                                                        .size(11.5),
+                                                );
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                    Err(e) => {
+                        ui.colored_label(DANGER, e);
+                    }
+                }
+            }
+            if copied_sql {
+                self.set_copy_flash("Copied SQL results (TSV)".into());
+            }
+        });
     }
 
     fn render_status_bar(
@@ -652,60 +1372,54 @@ impl GridTabState {
                     .size(12.0),
             );
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if let Some((_, stats, approx)) = sel_stats {
-                    let approx_prefix = if approx { "~" } else { "" };
+                    let prefix = if approx { "~" } else { "" };
                     if stats.numeric_count > 0 {
-                        ui.push_id("status_sum_btn", |ui| {
-                            let sum_display =
-                                format!("Sum: {approx_prefix}{}", format_money(stats.sum));
-                            let sum_btn = egui::Button::new(
-                                RichText::new(sum_display)
-                                    .color(SUCCESS)
-                                    .monospace()
-                                    .size(12.0)
-                                    .strong(),
-                            )
-                            .fill(SUCCESS.gamma_multiply(0.14))
-                            .stroke(Stroke::new(1.0_f32, SUCCESS.gamma_multiply(0.45)));
-                            if ui
-                                .add(sum_btn)
-                                .on_hover_text("Click to copy full-precision Sum")
-                                .clicked()
-                            {
-                                let raw = format_raw_f64(stats.sum);
-                                copy_text_both(ctx, &raw);
-                                self.set_copy_flash(format!("Copied Sum: {raw}"));
-                            }
-                        });
-                    }
-
-                    ui.push_id("status_count_btn", |ui| {
-                        let count_btn = egui::Button::new(
-                            RichText::new(format!(
-                                "Count: {approx_prefix}{}",
-                                format_count(stats.count as i64)
-                            ))
-                            .color(ACCENT)
-                            .monospace()
-                            .size(12.0)
-                            .strong(),
+                        let sum_btn = egui::Button::new(
+                            RichText::new(format!("Sum: {prefix}{}", format_money(stats.sum)))
+                                .color(SUCCESS)
+                                .monospace()
+                                .size(12.0)
+                                .strong(),
                         )
-                        .fill(ACCENT.gamma_multiply(0.14))
-                        .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.45)));
+                        .fill(SUCCESS.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.0_f32, SUCCESS.gamma_multiply(0.45)));
                         if ui
-                            .add(count_btn)
-                            .on_hover_text("Click to copy Count")
+                            .add(sum_btn)
+                            .on_hover_text("Click to copy full-precision Sum")
                             .clicked()
                         {
-                            let raw = stats.count.to_string();
-                            copy_text_both(ctx, &raw);
-                            self.set_copy_flash(format!("Copied Count: {raw}"));
+                            let raw = format_raw_f64(stats.sum);
+                            ctx.copy_text(raw.clone());
+                            self.set_copy_flash(format!("Copied Sum: {raw}"));
                         }
-                    });
+                    }
+
+                    let cnt_btn = egui::Button::new(
+                        RichText::new(format!(
+                            "Count: {prefix}{}",
+                            format_count(stats.count as i64)
+                        ))
+                        .color(ACCENT)
+                        .monospace()
+                        .size(12.0)
+                        .strong(),
+                    )
+                    .fill(ACCENT.gamma_multiply(0.14))
+                    .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.45)));
+                    if ui
+                        .add(cnt_btn)
+                        .on_hover_text("Click to copy Count")
+                        .clicked()
+                    {
+                        let raw = stats.count.to_string();
+                        ctx.copy_text(raw.clone());
+                        self.set_copy_flash(format!("Copied Count: {raw}"));
+                    }
                 } else {
                     ui.label(
-                        RichText::new("Select cell or drag range for Count / Sum")
+                        RichText::new("Select cell or drag range • Ctrl+C copies full precision")
                             .color(TEXT_MUTED)
                             .size(11.5),
                     );
@@ -718,66 +1432,57 @@ impl GridTabState {
         });
     }
 
-    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, worker: &DbWorker) {
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, cols: &[DynamicColumn]) {
         if ctx.wants_keyboard_input() {
             return;
         }
         let total_rows = self.summary.row_count.max(0) as usize;
-        let total_cols = GridColumn::ALL.len();
+        let total_cols = cols.len();
 
-        let (copy_pressed, paste_event_text, paste_key, undo_pressed, esc_pressed, shift, arrow) =
-            ctx.input(|i| {
-                let ctrl = i.modifiers.ctrl || i.modifiers.command;
-                let mut ev_copy = false;
-                let mut ev_paste: Option<String> = None;
-                for ev in &i.events {
-                    match ev {
-                        egui::Event::Copy => ev_copy = true,
-                        egui::Event::Paste(text) => ev_paste = Some(text.clone()),
-                        _ => {}
-                    }
+        let (copy_pressed, esc_pressed, shift, arrow) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let mut ev_copy = false;
+            for ev in &i.events {
+                if matches!(ev, egui::Event::Copy) {
+                    ev_copy = true;
                 }
-                let copy = ev_copy || (ctrl && i.key_pressed(egui::Key::C));
-                let paste_k = ctrl && i.key_pressed(egui::Key::V);
-                let undo = ctrl && i.key_pressed(egui::Key::Z);
-                let esc = i.key_pressed(egui::Key::Escape);
-                let shift = i.modifiers.shift;
-                let arrow = if i.key_pressed(egui::Key::ArrowUp) {
-                    Some((-1, 0))
-                } else if i.key_pressed(egui::Key::ArrowDown) {
-                    Some((1, 0))
-                } else if i.key_pressed(egui::Key::ArrowLeft) {
-                    Some((0, -1))
-                } else if i.key_pressed(egui::Key::ArrowRight) {
-                    Some((0, 1))
-                } else if i.key_pressed(egui::Key::PageUp) {
-                    Some((-20, 0))
-                } else if i.key_pressed(egui::Key::PageDown) {
-                    Some((20, 0))
-                } else {
-                    None
-                };
-                (copy, ev_paste, paste_k, undo, esc, shift, arrow)
-            });
+            }
+            let copy = ev_copy || (ctrl && i.key_pressed(egui::Key::C));
+            let esc = i.key_pressed(egui::Key::Escape);
+            let shift = i.modifiers.shift;
+            let arrow = if i.key_pressed(egui::Key::ArrowUp) {
+                Some((-1, 0))
+            } else if i.key_pressed(egui::Key::ArrowDown) {
+                Some((1, 0))
+            } else if i.key_pressed(egui::Key::ArrowLeft) {
+                Some((0, -1))
+            } else if i.key_pressed(egui::Key::ArrowRight) {
+                Some((0, 1))
+            } else if i.key_pressed(egui::Key::PageUp) {
+                Some((-20, 0))
+            } else if i.key_pressed(egui::Key::PageDown) {
+                Some((20, 0))
+            } else {
+                None
+            };
+            (copy, esc, shift, arrow)
+        });
 
         if copy_pressed && self.selection.range().is_some() {
             self.copy_selection_tsv(ctx);
-        } else if let Some(text) = paste_event_text {
-            if self.selection.range().is_some() {
-                self.paste_text_into_grid(&text, worker);
-            }
-        } else if paste_key && self.selection.range().is_some() {
-            self.paste_from_clipboard(worker);
-        } else if undo_pressed && !self.undo_stack.is_empty() {
-            self.undo_last_paste(worker);
         } else if esc_pressed {
             self.selection.clear();
             self.copied_range = None;
         } else if let Some((dr, dc)) = arrow {
-            self.selection.move_by(dr, dc, total_rows, total_cols, shift);
+            self.selection
+                .move_by(dr, dc, total_rows, total_cols, shift);
             if dr != 0 {
                 if let Some(active) = self.selection.active {
-                    self.pending_scroll_to = Some((active.row, None));
+                    if total_rows > PAGE_WINDOW_THRESHOLD {
+                        self.page_offset = (active.row / PAGE_SIZE) * PAGE_SIZE;
+                    }
+                    let local_r = active.row.saturating_sub(self.page_offset);
+                    self.pending_scroll_to = Some((local_r, None));
                 }
             }
         }
@@ -788,429 +1493,538 @@ impl GridTabState {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         worker: &DbWorker,
+        cols: &[DynamicColumn],
     ) {
-        use egui_extras::{Column, TableBuilder};
-
         let total_rows = self.summary.row_count.max(0) as usize;
-        let mut clicked_sort: Option<GridColumn> = None;
-        let mut clicked_filter: Option<(GridColumn, Pos2)> = None;
-        let mut min_visible: Option<usize> = None;
-        let mut max_visible: Option<usize> = None;
+        if cols.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("Selected worksheet has 0 columns (empty worksheet).")
+                        .color(TEXT_MUTED),
+                );
+            });
+            return;
+        }
 
+        // Windowed paging bar when > 200k rows so f32 scroll stays exact even at 100M+ rows
+        if total_rows > PAGE_WINDOW_THRESHOLD {
+            let page_end = (self.page_offset + PAGE_SIZE).min(total_rows);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Windowed View (100M+ Scale): Rows {} – {} of {}",
+                        format_count((self.page_offset + 1) as i64),
+                        format_count(page_end as i64),
+                        format_count(total_rows as i64)
+                    ))
+                    .monospace()
+                    .color(ACCENT)
+                    .size(11.5),
+                );
+                if ui
+                    .add_enabled(self.page_offset > 0, egui::Button::new("◀ Prev 100k"))
+                    .clicked()
+                {
+                    self.page_offset = self.page_offset.saturating_sub(PAGE_SIZE);
+                    self.pending_vscroll_offset = Some(0.0);
+                }
+                if ui
+                    .add_enabled(page_end < total_rows, egui::Button::new("Next 100k ▶"))
+                    .clicked()
+                {
+                    self.page_offset =
+                        (self.page_offset + PAGE_SIZE).min(total_rows.saturating_sub(1));
+                    self.pending_vscroll_offset = Some(0.0);
+                }
+            });
+            ui.add_space(2.0);
+        } else {
+            self.page_offset = 0;
+        }
+
+        let page_rows = if total_rows == 0 {
+            0
+        } else {
+            (total_rows - self.page_offset).min(PAGE_SIZE)
+        };
+
+        let mut col_x_starts = Vec::with_capacity(cols.len() + 1);
+        let mut acc_x = ROW_NUM_COL_WIDTH;
+        for w in &self.col_widths {
+            col_x_starts.push(acc_x);
+            acc_x += *w;
+        }
+        col_x_starts.push(acc_x);
+        let total_content_w = acc_x.max(ui.available_width());
+        let total_content_h = HEADER_HEIGHT + (page_rows as f32) * ROW_HEIGHT;
+
+        let mut scroll_area = egui::ScrollArea::both()
+            .id_salt("virtual_2d_grid")
+            .auto_shrink([false, false]);
+        if let Some(vy) = self.pending_vscroll_offset.take() {
+            scroll_area = scroll_area.vertical_scroll_offset(vy);
+        }
+        if let Some(hx) = self.pending_hscroll_offset.take() {
+            scroll_area = scroll_area.horizontal_scroll_offset(hx);
+        }
+
+        let mut clicked_sort: Option<String> = None;
+        let mut clicked_filter: Option<(usize, Pos2)> = None;
         let mut pending_begin: Option<(CellCoord, bool)> = None;
         let mut pending_extend: Option<CellCoord> = None;
-        let mut pending_copy_cell: Option<String> = None;
-        let mut pending_copy_sel = false;
-        let mut pending_copy_row: Option<GlRow> = None;
+        let mut vis_row_bounds: Option<(usize, usize)> = None;
+        let mut vis_col_bounds: Option<(usize, usize)> = None;
 
-        let mut col_x_ranges: [Option<(f32, f32)>; 14] = [None; 14];
-        let mut sel_union_rect: Option<Rect> = None;
-        let mut copied_union_rect: Option<Rect> = None;
-
-        let (latest_pos, hover_pos, primary_pressed, primary_down, primary_released, shift) =
+        let (primary_pressed, primary_down, primary_released, shift_down, latest_pos, hover_pos) =
             ctx.input(|i| {
                 (
-                    i.pointer.latest_pos(),
-                    i.pointer.hover_pos(),
                     i.pointer.primary_pressed(),
                     i.pointer.primary_down(),
                     i.pointer.primary_released(),
                     i.modifiers.shift,
+                    i.pointer.latest_pos(),
+                    i.pointer.hover_pos(),
                 )
             });
 
-        let scroll_req = self.pending_scroll_to.take();
-        let hscroll_req = self.pending_hscroll_offset.take();
-
-        let table_frame = egui::Frame::new()
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(egui::CornerRadius::same(4))
-            .show(ui, |ui| {
-                let mut hscroll = egui::ScrollArea::horizontal()
-                    .id_salt("grid_hscroll")
-                    .drag_to_scroll(false)
-                    .auto_shrink([false, false]);
-                if let Some(hx) = hscroll_req {
-                    hscroll = hscroll.horizontal_scroll_offset(hx);
+        // Handle active column resize drag globally
+        if let Some((col_idx, start_x, start_w)) = self.resizing_col {
+            if primary_down {
+                if let Some(pos) = latest_pos {
+                    self.col_widths[col_idx] = (start_w + (pos.x - start_x)).clamp(52.0, 680.0);
                 }
-                hscroll.show(ui, |ui| {
-                    let mut builder = TableBuilder::new(ui)
-                        .id_salt("main_gl_grid")
-                        .drag_to_scroll(false)
-                        .striped(false)
-                        .resizable(true)
-                        .cell_layout(egui::Layout::left_to_right(Align::Center));
+            } else {
+                self.resizing_col = None;
+            }
+        }
 
-                    if let Some((row_idx, align)) = scroll_req {
-                        builder = builder.scroll_to_row(row_idx, align);
-                    }
+        let scroll_out = scroll_area.show_viewport(ui, |ui, viewport| {
+            let (full_rect, _) = ui.allocate_exact_size(
+                egui::vec2(total_content_w, total_content_h),
+                egui::Sense::hover(),
+            );
+            let origin = full_rect.min;
+            let painter = ui.painter_at(Rect::from_min_size(
+                origin + viewport.min.to_vec2(),
+                viewport.size(),
+            ));
 
-                    for &col in &GridColumn::ALL {
-                        builder = builder.column(
-                            Column::initial(col.default_width())
-                                .at_least(58.0)
-                                .resizable(true)
-                                .clip(true),
+            // Determine visible row range (in local page coordinates)
+            let body_top_rel = (viewport.min.y - HEADER_HEIGHT).max(0.0);
+            let body_bot_rel = (viewport.max.y - HEADER_HEIGHT).max(0.0);
+            let vis_r_start = (body_top_rel / ROW_HEIGHT).floor() as usize;
+            let vis_r_end = if page_rows == 0 {
+                0
+            } else {
+                ((body_bot_rel / ROW_HEIGHT).ceil() as usize).min(page_rows - 1)
+            };
+
+            // Determine visible column range via binary search on `col_x_starts`
+            let vis_x0 = viewport.min.x;
+            let vis_x1 = viewport.max.x;
+            let vis_c_start = col_x_starts
+                .partition_point(|&x| x <= vis_x0)
+                .saturating_sub(1)
+                .min(cols.len().saturating_sub(1));
+            let vis_c_end = col_x_starts
+                .partition_point(|&x| x < vis_x1)
+                .min(cols.len().saturating_sub(1));
+
+            if page_rows > 0 {
+                vis_row_bounds =
+                    Some((self.page_offset + vis_r_start, self.page_offset + vis_r_end));
+            }
+            if !cols.is_empty() {
+                vis_col_bounds = Some((vis_c_start, vis_c_end));
+            }
+
+            // Handle pending scroll_to from arrow navigation
+            if let Some((local_r, _)) = self.pending_scroll_to.take() {
+                let row_y = local_r as f32 * ROW_HEIGHT;
+                let vis_h = (viewport.height() - HEADER_HEIGHT).max(ROW_HEIGHT);
+                if row_y < body_top_rel {
+                    self.pending_vscroll_offset = Some(row_y);
+                } else if row_y + ROW_HEIGHT > body_top_rel + vis_h {
+                    self.pending_vscroll_offset = Some((row_y + ROW_HEIGHT - vis_h).max(0.0));
+                }
+            }
+
+            // Render visible data rows first (so frozen header paints cleanly on top)
+            let mut sel_union_rect: Option<Rect> = None;
+            let mut copied_union_rect: Option<Rect> = None;
+            let body_clip_rect = Rect::from_min_max(
+                Pos2::new(
+                    origin.x + viewport.min.x,
+                    origin.y + viewport.min.y + HEADER_HEIGHT,
+                ),
+                Pos2::new(origin.x + viewport.max.x, origin.y + viewport.max.y),
+            );
+
+            if page_rows > 0 {
+                for local_r in vis_r_start..=vis_r_end {
+                    let global_r = self.page_offset + local_r;
+                    let y0 = origin.y + HEADER_HEIGHT + (local_r as f32) * ROW_HEIGHT;
+                    let row_rect = Rect::from_min_size(
+                        Pos2::new(origin.x + viewport.min.x, y0),
+                        egui::vec2(viewport.width(), ROW_HEIGHT),
+                    );
+                    let row_hovered = hover_pos.is_some_and(|p| {
+                        body_clip_rect.contains(p) && p.y >= y0 && p.y <= y0 + ROW_HEIGHT
+                    });
+                    let row_opt = self.cached_row_at(global_r);
+                    let is_pre_hdr = row_opt.is_some_and(|r| r.row_kind == "pre_header");
+                    let is_hdr_row = row_opt.is_some_and(|r| r.row_kind == "header");
+                    let is_blank_r = row_opt.is_some_and(|r| r.is_blank_row);
+
+                    let base_bg = if row_hovered {
+                        BG_ROW_HOVER
+                    } else if is_hdr_row {
+                        ACCENT.gamma_multiply(0.14)
+                    } else if local_r % 2 == 1 {
+                        BG_ROW_STRIPE
+                    } else {
+                        BG_SURFACE
+                    };
+                    painter.rect_filled(row_rect, 0.0, base_bg);
+
+                    // Visible data cells
+                    for col_idx in vis_c_start..=vis_c_end {
+                        let x0 = origin.x + col_x_starts[col_idx];
+                        let w = self.col_widths[col_idx];
+                        let cell_rect =
+                            Rect::from_min_size(Pos2::new(x0, y0), egui::vec2(w, ROW_HEIGHT));
+                        let coord = CellCoord {
+                            row: global_r,
+                            col: col_idx,
+                        };
+                        let in_sel = self.selection.contains(global_r, col_idx);
+                        let is_anchor = self.selection.is_anchor(global_r, col_idx);
+                        if is_anchor {
+                            painter.rect_filled(cell_rect, 0.0, theme::accent_anchor_bg());
+                        } else if in_sel {
+                            painter.rect_filled(cell_rect, 0.0, theme::accent_cell_bg());
+                        }
+
+                        if in_sel {
+                            sel_union_rect = Some(match sel_union_rect {
+                                Some(r) => r.union(cell_rect),
+                                None => cell_rect,
+                            });
+                        }
+                        if let Some(cr) = self.copied_range {
+                            if global_r >= cr.r_min
+                                && global_r <= cr.r_max
+                                && col_idx >= cr.c_min
+                                && col_idx <= cr.c_max
+                            {
+                                copied_union_rect = Some(match copied_union_rect {
+                                    Some(r) => r.union(cell_rect),
+                                    None => cell_rect,
+                                });
+                            }
+                        }
+
+                        // Cell pointer selection
+                        if self.popover.is_none() && self.resizing_col.is_none() {
+                            if let Some(pos) = latest_pos {
+                                if body_clip_rect.contains(pos) && cell_rect.contains(pos) {
+                                    if primary_pressed {
+                                        pending_begin = Some((coord, shift_down));
+                                    } else if self.selection.is_dragging && primary_down {
+                                        pending_extend = Some(coord);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Paint text
+                        if let Some(row_data) = row_opt {
+                            if let Some(val_idx) = col_idx.checked_sub(self.col_slice_start) {
+                                if let Some(Some(val)) = row_data.values.get(val_idx) {
+                                    let col_meta = &cols[col_idx];
+                                    let (ct, has_f) = row_data.cell_type_at(col_meta.col_pos);
+                                    let txt_col = if ct == CellType::Error {
+                                        DANGER
+                                    } else if is_pre_hdr {
+                                        TEXT_MUTED
+                                    } else if has_f {
+                                        Color32::from_rgb(0xB8, 0xDF, 0xFF)
+                                    } else {
+                                        TEXT_PRIMARY
+                                    };
+                                    let is_right = ct == CellType::Number;
+                                    let font = if is_right || ct == CellType::Date {
+                                        egui::FontId::monospace(11.5)
+                                    } else {
+                                        egui::FontId::proportional(12.0)
+                                    };
+                                    let galley = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            val.replace(['\r', '\n'], " "),
+                                            font,
+                                            txt_col,
+                                        )
+                                    });
+                                    let cell_clip = painter
+                                        .with_clip_rect(cell_rect.shrink2(egui::vec2(5.0, 1.0)));
+                                    let text_pos = if is_right {
+                                        Pos2::new(
+                                            (cell_rect.right() - 6.0 - galley.size().x)
+                                                .max(cell_rect.left() + 5.0),
+                                            cell_rect.center().y - galley.size().y * 0.5,
+                                        )
+                                    } else {
+                                        Pos2::new(
+                                            cell_rect.left() + 6.0,
+                                            cell_rect.center().y - galley.size().y * 0.5,
+                                        )
+                                    };
+                                    cell_clip.galley(text_pos, galley, txt_col);
+                                }
+                            }
+                        } else if col_idx == vis_c_start {
+                            painter.text(
+                                Pos2::new(cell_rect.left() + 6.0, cell_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "...",
+                                egui::FontId::monospace(11.0),
+                                TEXT_MUTED,
+                            );
+                        }
+
+                        painter.line_segment(
+                            [cell_rect.right_top(), cell_rect.right_bottom()],
+                            Stroke::new(0.5_f32, BORDER.gamma_multiply(0.5)),
                         );
                     }
 
-                    builder
-                        .header(26.0, |mut header| {
-                            for (c_idx, &col) in GridColumn::ALL.iter().enumerate() {
-                                header.col(|ui| {
-                                    let bg_rect = ui.max_rect();
-                                    col_x_ranges[c_idx] = Some((bg_rect.left(), bg_rect.right()));
-                                    ui.painter().rect_filled(bg_rect, 0.0, BG_ELEVATED);
-                                    ui.painter().line_segment(
-                                        [bg_rect.right_top(), bg_rect.right_bottom()],
-                                        Stroke::new(1.0_f32, BORDER),
-                                    );
+                    painter.line_segment(
+                        [row_rect.left_bottom(), row_rect.right_bottom()],
+                        Stroke::new(0.5_f32, BORDER.gamma_multiply(0.55)),
+                    );
 
-                                    let filter_btn_w = 18.0_f32;
-                                    let filter_rect = Rect::from_min_size(
-                                        Pos2::new(
-                                            (bg_rect.right() - filter_btn_w - 4.0)
-                                                .max(bg_rect.left()),
-                                            bg_rect.center().y - 9.0,
-                                        ),
-                                        egui::vec2(18.0, 18.0),
-                                    );
-                                    let sort_rect = Rect::from_min_max(
-                                        bg_rect.min,
-                                        Pos2::new(filter_rect.left() - 2.0, bg_rect.bottom()),
-                                    );
-
-                                    let sort_resp = ui.interact(
-                                        sort_rect,
-                                        ui.id().with(("hdr_sort", c_idx)),
-                                        egui::Sense::click(),
-                                    );
-                                    if sort_resp.hovered() {
-                                        ui.painter().rect_filled(
-                                            sort_rect,
-                                            2.0,
-                                            Color32::from_rgb(0x26, 0x2D, 0x3C),
-                                        );
-                                    }
-
-                                    let sort_state = self.sort.filter(|s| s.col == col);
-                                    let text_x = if col.is_numeric() {
-                                        sort_rect.right()
-                                            - if sort_state.is_some() { 16.0 } else { 6.0 }
-                                    } else {
-                                        sort_rect.left() + 6.0
-                                    };
-                                    let text_align = if col.is_numeric() {
-                                        egui::Align2::RIGHT_CENTER
-                                    } else {
-                                        egui::Align2::LEFT_CENTER
-                                    };
-                                    let galley = ui.painter().layout_no_wrap(
-                                        col.display_name().to_string(),
-                                        egui::FontId::proportional(12.0),
-                                        TEXT_PRIMARY,
-                                    );
-                                    let text_pos = Pos2::new(text_x, sort_rect.center().y);
-                                    let text_rect = text_align.anchor_size(text_pos, galley.size());
-                                    ui.painter().galley(text_rect.min, galley, TEXT_PRIMARY);
-
-                                    if let Some(s) = sort_state {
-                                        let tri_center = if col.is_numeric() {
-                                            Pos2::new(sort_rect.right() - 8.0, sort_rect.center().y)
-                                        } else {
-                                            Pos2::new(
-                                                (text_rect.right() + 9.0)
-                                                    .min(sort_rect.right() - 6.0),
-                                                sort_rect.center().y,
-                                            )
-                                        };
-                                        theme::draw_sort_triangle(
-                                            ui.painter(),
-                                            tri_center,
-                                            s.ascending,
-                                            ACCENT,
-                                        );
-                                    }
-
-                                    if sort_resp.clicked() {
-                                        clicked_sort = Some(col);
-                                    }
-
-                                    let filt_resp = ui.interact(
-                                        filter_rect,
-                                        ui.id().with(("hdr_filt", c_idx)),
-                                        egui::Sense::click(),
-                                    );
-                                    let is_active = self.filter.has_column_filter(col)
-                                        || self.popover.as_ref().is_some_and(|p| p.col == col);
-                                    theme::draw_filter_chevron(
-                                        ui.painter(),
-                                        filter_rect,
-                                        is_active,
-                                        filt_resp.hovered(),
-                                    );
-                                    if filt_resp.clicked() {
-                                        clicked_filter = Some((
-                                            col,
-                                            Pos2::new(bg_rect.left(), bg_rect.bottom() + 2.0),
-                                        ));
-                                    }
-                                });
+                    // Pinned Excel Row Number cell on the left (`viewport.min.x`)
+                    let rn_rect = Rect::from_min_size(
+                        Pos2::new(origin.x + viewport.min.x, y0),
+                        egui::vec2(ROW_NUM_COL_WIDTH, ROW_HEIGHT),
+                    );
+                    painter.rect_filled(rn_rect, 0.0, BG_ELEVATED);
+                    painter.rect_stroke(
+                        rn_rect,
+                        0.0,
+                        Stroke::new(0.5_f32, BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    let rn_txt = if let Some(rd) = row_opt {
+                        if rd.excel_row > 0 {
+                            if is_blank_r {
+                                format!("{} ·", rd.excel_row)
+                            } else {
+                                rd.excel_row.to_string()
                             }
-                        })
-                        .body(|body| {
-                            body.rows(22.0, total_rows, |mut row| {
-                                let row_idx = row.index();
-                                min_visible =
-                                    Some(min_visible.map_or(row_idx, |m| m.min(row_idx)));
-                                max_visible =
-                                    Some(max_visible.map_or(row_idx, |m| m.max(row_idx)));
-
-                                let gl_opt = self.cached_row_at(row_idx).cloned();
-
-                                for (col_idx, &col) in GridColumn::ALL.iter().enumerate() {
-                                    row.col(|ui| {
-                                        let cell_rect = ui.max_rect();
-                                        let cell_clip = ui.clip_rect();
-                                        let visible_cell_rect = cell_rect.intersect(cell_clip);
-                                        col_x_ranges[col_idx] =
-                                            Some((cell_rect.left(), cell_rect.right()));
-
-                                        let row_hovered = hover_pos.is_some_and(|p| {
-                                            visible_cell_rect.is_positive()
-                                                && p.y >= visible_cell_rect.top()
-                                                && p.y <= visible_cell_rect.bottom()
-                                                && cell_clip.contains(p)
-                                        });
-                                        let coord = CellCoord {
-                                            row: row_idx,
-                                            col: col_idx,
-                                        };
-
-                                        let in_sel = self.selection.contains(row_idx, col_idx);
-                                        let is_anchor = self.selection.is_anchor(row_idx, col_idx);
-                                        let bg = if is_anchor {
-                                            theme::accent_anchor_bg()
-                                        } else if in_sel {
-                                            theme::accent_cell_bg()
-                                        } else if row_hovered {
-                                            BG_ROW_HOVER
-                                        } else if row_idx % 2 == 1 {
-                                            BG_ROW_STRIPE
-                                        } else {
-                                            BG_SURFACE
-                                        };
-                                        ui.painter().rect_filled(cell_rect, 0.0, bg);
-                                        ui.painter().line_segment(
-                                            [cell_rect.left_bottom(), cell_rect.right_bottom()],
-                                            Stroke::new(0.5_f32, BORDER.gamma_multiply(0.55)),
-                                        );
-
-                                        if in_sel {
-                                            sel_union_rect = Some(match sel_union_rect {
-                                                Some(r) => r.union(cell_rect),
-                                                None => cell_rect,
-                                            });
-                                        }
-                                        if let Some(cr) = self.copied_range {
-                                            if row_idx >= cr.r_min
-                                                && row_idx <= cr.r_max
-                                                && col_idx >= cr.c_min
-                                                && col_idx <= cr.c_max
-                                            {
-                                                copied_union_rect = Some(match copied_union_rect {
-                                                    Some(r) => r.union(cell_rect),
-                                                    None => cell_rect,
-                                                });
-                                            }
-                                        }
-
-                                        if self.popover.is_none() {
-                                            if let Some(pos) = latest_pos {
-                                                if visible_cell_rect.is_positive()
-                                                    && visible_cell_rect.contains(pos)
-                                                {
-                                                    if primary_pressed {
-                                                        pending_begin = Some((coord, shift));
-                                                    } else if self.selection.is_dragging
-                                                        && primary_down
-                                                    {
-                                                        pending_extend = Some(coord);
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        let display_text = match &gl_opt {
-                                            Some(gl) => gl.cell_display(col),
-                                            None => "...".to_string(),
-                                        };
-
-                                        let mut rich = RichText::new(&display_text)
-                                            .color(TEXT_PRIMARY)
-                                            .size(12.0);
-                                        if col.is_monospace() {
-                                            rich = rich.monospace();
-                                        }
-
-                                        let align = if col.is_numeric() {
-                                            egui::Layout::right_to_left(Align::Center)
-                                        } else {
-                                            egui::Layout::left_to_right(Align::Center)
-                                        };
-
-                                        let resp = ui
-                                            .with_layout(align, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(rich)
-                                                        .truncate()
-                                                        .selectable(false)
-                                                        .sense(egui::Sense::click()),
-                                                )
-                                            })
-                                            .inner;
-
-                                        if let Some(gl) = &gl_opt {
-                                            let raw_cell = gl.cell_raw(col);
-                                            resp.context_menu(|ui| {
-                                                if ui.button("Copy Cell (Raw)").clicked() {
-                                                    pending_copy_cell = Some(raw_cell.clone());
-                                                    ui.close_menu();
-                                                }
-                                                if self.selection.range().is_some()
-                                                    && ui.button("Copy Selection (TSV)").clicked()
-                                                {
-                                                    pending_copy_sel = true;
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button("Copy Row (TSV)").clicked() {
-                                                    pending_copy_row = Some(gl.clone());
-                                                    ui.close_menu();
-                                                }
-                                            });
-                                        }
-                                    });
-                                }
-                            });
-                        })
-                })
-            });
-
-        let hscroll_out = &table_frame.inner;
-        let table_out = &hscroll_out.inner;
-        let raw_viewport = table_out.inner_rect.intersect(hscroll_out.inner_rect);
-        let body_viewport = if raw_viewport.is_positive() {
-            raw_viewport
-        } else {
-            table_frame.response.rect
-        };
-        let painter = ui.painter().with_clip_rect(body_viewport);
-
-        if let Some(cr_rect) = copied_union_rect {
-            let phase = ctx.input(|i| i.time as f32 * 18.0_f32);
-            theme::draw_dotted_rect(
-                &painter,
-                cr_rect.shrink(1.0_f32),
-                SUCCESS.gamma_multiply(0.9),
-                1.5_f32,
-                phase,
-            );
-            ctx.request_repaint_after(Duration::from_millis(80));
-        }
-
-        if let Some(sel_rect) = sel_union_rect {
-            theme::draw_dotted_rect(
-                &painter,
-                sel_rect.shrink(0.5_f32),
-                theme::accent_dot_border(),
-                1.5_f32,
-                0.0_f32,
-            );
-        }
-
-        if let Some((coord, is_shift)) = pending_begin {
-            if latest_pos.is_some_and(|p| body_viewport.contains(p)) {
-                if let Some(focused_id) = ctx.memory(|m| m.focused()) {
-                    ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                        } else {
+                            (global_r + 1).to_string()
+                        }
+                    } else {
+                        (global_r + 1).to_string()
+                    };
+                    painter.text(
+                        Pos2::new(rn_rect.right() - 8.0, rn_rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        rn_txt,
+                        egui::FontId::monospace(11.0),
+                        if is_blank_r {
+                            TEXT_MUTED.gamma_multiply(0.7)
+                        } else {
+                            TEXT_MUTED
+                        },
+                    );
                 }
-                self.selection.begin_selection(coord, is_shift);
             }
+
+            if let Some(cr_rect) = copied_union_rect {
+                let t = ui.input(|i| i.time) as f32;
+                theme::draw_dotted_rect(&painter, cr_rect.shrink(0.5), ACCENT, 1.5, t * 24.0);
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            if let Some(sr_rect) = sel_union_rect {
+                theme::draw_dotted_rect(
+                    &painter,
+                    sr_rect.shrink(0.5),
+                    theme::accent_dot_border(),
+                    1.5,
+                    0.0,
+                );
+            }
+
+            // Frozen Header Row (pinned at `viewport.min.y`)
+            let hdr_y = origin.y + viewport.min.y;
+            for col_idx in vis_c_start..=vis_c_end {
+                let x0 = origin.x + col_x_starts[col_idx];
+                let w = self.col_widths[col_idx];
+                let hdr_rect =
+                    Rect::from_min_size(Pos2::new(x0, hdr_y), egui::vec2(w, HEADER_HEIGHT));
+                let col = &cols[col_idx];
+
+                painter.rect_filled(hdr_rect, 0.0, BG_ELEVATED);
+                painter.rect_stroke(
+                    hdr_rect,
+                    0.0,
+                    Stroke::new(0.75_f32, BORDER),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Resize handle on right edge (6px wide)
+                let resize_rect = Rect::from_min_max(
+                    Pos2::new(hdr_rect.right() - 4.0, hdr_rect.top()),
+                    Pos2::new(hdr_rect.right() + 2.0, hdr_rect.bottom()),
+                );
+                if let Some(pos) = latest_pos {
+                    if resize_rect.contains(pos) {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        if primary_pressed {
+                            self.resizing_col = Some((col_idx, pos.x, w));
+                        }
+                    }
+                }
+
+                // Filter icon rect (`16x16`)
+                let filt_rect = Rect::from_center_size(
+                    Pos2::new(hdr_rect.right() - 13.0, hdr_rect.center().y),
+                    egui::vec2(15.0, 15.0),
+                );
+                let sort_rect = Rect::from_min_max(
+                    hdr_rect.min,
+                    Pos2::new(
+                        (filt_rect.left() - 3.0).max(hdr_rect.left() + 6.0),
+                        hdr_rect.bottom(),
+                    ),
+                );
+
+                let is_filt_active = self.filter.has_column_filter(&col.internal_id)
+                    || self
+                        .popover
+                        .as_ref()
+                        .is_some_and(|p| p.col_id == col.internal_id);
+                let filt_hovered = hover_pos.is_some_and(|p| filt_rect.contains(p));
+                theme::draw_filter_chevron(&painter, filt_rect, is_filt_active, filt_hovered);
+
+                if primary_pressed && self.resizing_col.is_none() {
+                    if let Some(pos) = latest_pos {
+                        if filt_rect.contains(pos) {
+                            clicked_filter = Some((
+                                col_idx,
+                                Pos2::new(hdr_rect.left(), hdr_rect.bottom() + 2.0),
+                            ));
+                        } else if sort_rect.contains(pos) {
+                            clicked_sort = Some(col.internal_id.clone());
+                        }
+                    }
+                }
+
+                // Header label + duplicate/blank styling + sort triangle
+                let hdr_color = if col.is_blank_header {
+                    TEXT_MUTED
+                } else {
+                    TEXT_PRIMARY
+                };
+                let hdr_galley = ui.fonts(|f| {
+                    f.layout_no_wrap(
+                        col.display_header.clone(),
+                        egui::FontId::proportional(12.0),
+                        hdr_color,
+                    )
+                });
+                let hdr_clip = painter.with_clip_rect(sort_rect.shrink2(egui::vec2(4.0, 2.0)));
+                hdr_clip.galley(
+                    Pos2::new(
+                        sort_rect.left() + 6.0,
+                        sort_rect.center().y - hdr_galley.size().y * 0.5,
+                    ),
+                    hdr_galley,
+                    hdr_color,
+                );
+
+                if let Some(s) = &self.sort {
+                    if s.col_id == col.internal_id {
+                        theme::draw_sort_triangle(
+                            &painter,
+                            Pos2::new(sort_rect.right() - 8.0, sort_rect.center().y),
+                            s.ascending,
+                            ACCENT,
+                        );
+                    }
+                }
+            }
+
+            // Top-left corner frozen cell (`Excel Row`)
+            let corner_rect = Rect::from_min_size(
+                Pos2::new(origin.x + viewport.min.x, hdr_y),
+                egui::vec2(ROW_NUM_COL_WIDTH, HEADER_HEIGHT),
+            );
+            painter.rect_filled(corner_rect, 0.0, BG_ELEVATED);
+            painter.rect_stroke(
+                corner_rect,
+                0.0,
+                Stroke::new(1.0_f32, BORDER),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                corner_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Row #",
+                egui::FontId::proportional(11.5),
+                TEXT_MUTED,
+            );
+        });
+
+        // Apply selectionbegin/extend and edge autoscroll
+        if let Some((coord, is_shift)) = pending_begin {
+            if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(focused_id));
+            }
+            self.selection.begin_selection(coord, is_shift);
         }
         if let Some(coord) = pending_extend {
             self.selection.extend_drag(coord);
         }
 
-        // Smooth, controllable Excel-like edge auto-scroll (vertical + horizontal)
-        if self.selection.is_dragging && primary_down && self.popover.is_none() && total_rows > 0 {
-            if let (Some(pos), Some(vis_min), Some(vis_max)) =
-                (latest_pos, min_visible, max_visible)
-            {
-                let target_col = col_at_x(pos.x, &col_x_ranges)
-                    .unwrap_or_else(|| self.selection.active.map(|c| c.col).unwrap_or(0));
-
-                let mut v_step_dir: Option<(isize, usize, u128)> = None;
-                if pos.y > body_viewport.bottom() {
-                    let over = pos.y - body_viewport.bottom();
-                    let (step, ms) = autoscroll_pace(over);
-                    v_step_dir = Some((1, step, ms));
-                } else if pos.y < body_viewport.top() {
-                    let over = body_viewport.top() - pos.y;
-                    let (step, ms) = autoscroll_pace(over);
-                    v_step_dir = Some((-1, step, ms));
+        if self.selection.is_dragging && primary_down && self.popover.is_none() && page_rows > 0 {
+            let body_vp = Rect::from_min_max(
+                Pos2::new(
+                    scroll_out.inner_rect.left() + ROW_NUM_COL_WIDTH,
+                    scroll_out.inner_rect.top() + HEADER_HEIGHT,
+                ),
+                scroll_out.inner_rect.max,
+            );
+            if let (Some(pos), Some((vis_min, vis_max))) = (latest_pos, vis_row_bounds) {
+                let mut v_dir: Option<(isize, usize, u128)> = None;
+                if pos.y > body_vp.bottom() {
+                    let (st, ms) = autoscroll_pace(pos.y - body_vp.bottom());
+                    v_dir = Some((1, st, ms));
+                } else if pos.y < body_vp.top() {
+                    let (st, ms) = autoscroll_pace(body_vp.top() - pos.y);
+                    v_dir = Some((-1, st, ms));
                 }
-
-                let h_offset = hscroll_out.state.offset.x;
-                let h_max = (hscroll_out.content_size.x - hscroll_out.inner_rect.width()).max(0.0);
-                let mut h_delta: Option<(f32, u128)> = None;
-                if pos.x > body_viewport.right() && h_offset < h_max {
-                    let over = pos.x - body_viewport.right();
-                    let (step, ms) = autoscroll_pace(over);
-                    h_delta = Some((step as f32 * 16.0, ms));
-                } else if pos.x < body_viewport.left() && h_offset > 0.0 {
-                    let over = body_viewport.left() - pos.x;
-                    let (step, ms) = autoscroll_pace(over);
-                    h_delta = Some((-(step as f32 * 16.0), ms));
-                }
-
-                if v_step_dir.is_some() || h_delta.is_some() {
-                    let wait_ms = match (v_step_dir, h_delta) {
-                        (Some((_, _, vm)), Some((_, hm))) => vm.min(hm),
-                        (Some((_, _, vm)), None) => vm,
-                        (None, Some((_, hm))) => hm,
-                        (None, None) => 95,
-                    };
-                    if self.last_autoscroll.elapsed().as_millis() >= wait_ms {
+                if let Some((dir, step, ms)) = v_dir {
+                    if self.last_autoscroll.elapsed().as_millis() >= ms {
                         self.last_autoscroll = Instant::now();
-
-                        if let Some((dir, step, _)) = v_step_dir {
-                            let cur_row = self.selection.active.map(|c| c.row).unwrap_or(vis_max);
-                            let next_row = if dir > 0 {
-                                cur_row.max(vis_min).saturating_add(step).min(total_rows - 1)
-                            } else {
-                                cur_row.min(vis_max).saturating_sub(step)
-                            };
-                            self.selection.extend_drag(CellCoord {
-                                row: next_row,
-                                col: target_col,
-                            });
-                            let align = if dir > 0 {
-                                Align::BOTTOM
-                            } else {
-                                Align::TOP
-                            };
-                            self.pending_scroll_to = Some((next_row, Some(align)));
-                        } else if let Some(cur_row) = self.selection.active.map(|c| c.row) {
-                            self.selection.extend_drag(CellCoord {
-                                row: cur_row,
-                                col: target_col,
-                            });
+                        let cur_r = self.selection.active.map(|c| c.row).unwrap_or(vis_max);
+                        let cur_c = self.selection.active.map(|c| c.col).unwrap_or(0);
+                        let next_r = if dir > 0 {
+                            cur_r.max(vis_min).saturating_add(step).min(total_rows - 1)
+                        } else {
+                            cur_r.min(vis_max).saturating_sub(step)
+                        };
+                        self.selection.extend_drag(CellCoord {
+                            row: next_r,
+                            col: cur_c,
+                        });
+                        if total_rows > PAGE_WINDOW_THRESHOLD {
+                            self.page_offset = (next_r / PAGE_SIZE) * PAGE_SIZE;
                         }
-
-                        if let Some((dx, _)) = h_delta {
-                            self.pending_hscroll_offset =
-                                Some((h_offset + dx).clamp(0.0, h_max));
-                        }
+                        self.pending_scroll_to =
+                            Some((next_r.saturating_sub(self.page_offset), None));
                     }
                     ctx.request_repaint();
                 }
@@ -1221,66 +2035,83 @@ impl GridTabState {
             self.selection.end_drag();
         }
 
-        if let Some((col, anchor)) = clicked_filter {
-            self.open_column_filter_popover(col, anchor, worker);
+        if let Some(col_idx) = clicked_filter.as_ref().map(|(i, _)| *i) {
+            let anchor = clicked_filter.unwrap().1;
+            self.open_column_filter_popover(col_idx, anchor, worker, cols);
+            return;
+        }
+        if let Some(col_id) = clicked_sort {
+            self.cycle_sort(&col_id, worker);
             return;
         }
 
-        if let Some(col) = clicked_sort {
-            self.cycle_sort(col, worker);
-            return;
-        }
+        // Virtualized 2D prefetching (rows + columns!)
+        if let (Some((vis_r_min, vis_r_max)), Some((vis_c_min, vis_c_max))) =
+            (vis_row_bounds, vis_col_bounds)
+        {
+            let row_end = self.cache_offset + self.cached_rows.len();
+            let row_miss = vis_r_min < self.cache_offset || vis_r_max >= row_end;
+            let row_near_top =
+                self.cache_offset > 0 && vis_r_min < self.cache_offset + PREFETCH_ROW_MARGIN;
+            let row_near_bot = row_end < total_rows && vis_r_max + PREFETCH_ROW_MARGIN >= row_end;
 
-        if let Some(raw) = pending_copy_cell {
-            copy_text_both(ctx, &raw);
-            self.set_copy_flash(format!("Copied cell: {raw}"));
-        } else if pending_copy_sel {
-            self.copy_selection_tsv(ctx);
-        } else if let Some(gl) = pending_copy_row {
-            let tsv = format!("{}\n{}", GlRow::tsv_header(), gl.to_tsv_line());
-            copy_text_both(ctx, &tsv);
-            self.set_copy_flash("Copied row (TSV)".into());
-        }
+            let col_end = self.col_slice_start + self.col_slice_count;
+            let col_miss = vis_c_min < self.col_slice_start || vis_c_max >= col_end;
+            let col_near_left =
+                self.col_slice_start > 0 && vis_c_min < self.col_slice_start + COL_PREFETCH_MARGIN;
+            let col_near_right = col_end < cols.len() && vis_c_max + COL_PREFETCH_MARGIN >= col_end;
 
-        // Virtualized slice prefetching when visible rows exit the cached window.
-        if let (Some(vis_min), Some(vis_max)) = (min_visible, max_visible) {
-            let cache_end = self.cache_offset + self.cached_rows.len();
-            let near_top = self.cache_offset > 0 && vis_min < self.cache_offset + PREFETCH_MARGIN;
-            let near_bottom = cache_end < total_rows && vis_max + PREFETCH_MARGIN >= cache_end;
-            let miss = vis_min < self.cache_offset || vis_max >= cache_end;
+            if (row_miss
+                || row_near_top
+                || row_near_bot
+                || col_miss
+                || col_near_left
+                || col_near_right)
+                && total_rows > 0
+            {
+                let want_row_offset = vis_r_min.saturating_sub(100);
+                let want_col_start = vis_c_min.saturating_sub(8);
+                let want_col_count = (vis_c_max - want_col_start + 16).max(COL_CACHE_WINDOW);
 
-            if (miss || near_top || near_bottom) && total_rows > 0 {
-                let want_offset = vis_min.saturating_sub(150);
-                let want_limit = CACHE_WINDOW_SIZE;
-                let same_in_flight = self
-                    .in_flight_range
-                    .map(|(qid, o, l)| {
-                        qid == self.query_id && o == want_offset && l == want_limit
-                    })
-                    .unwrap_or(false);
-                if !same_in_flight {
-                    self.in_flight_range = Some((self.query_id, want_offset, want_limit));
-                    worker.send(WorkerRequest::QuerySlice {
-                        query_id: self.query_id,
-                        filter: self.filter.clone(),
-                        sort: self.sort,
-                        offset: want_offset,
-                        limit: want_limit,
-                    });
+                let same = self.in_flight_slice.is_some_and(|(qid, ro, cs, cc)| {
+                    qid == self.query_id
+                        && ro == want_row_offset
+                        && cs == want_col_start
+                        && cc == want_col_count
+                });
+                if !same {
+                    if let Some(target) = self.active_target.clone() {
+                        self.in_flight_slice = Some((
+                            self.query_id,
+                            want_row_offset,
+                            want_col_start,
+                            want_col_count,
+                        ));
+                        worker.send(WorkerRequest::QuerySlice {
+                            query_id: self.query_id,
+                            target,
+                            col_slice_start: want_col_start,
+                            col_slice_count: want_col_count,
+                            filter: self.filter.clone(),
+                            sort: self.sort.clone(),
+                            offset: want_row_offset,
+                            limit: CACHE_ROW_WINDOW,
+                        });
+                    }
                 }
             }
         }
     }
 
-    fn cycle_sort(&mut self, col: GridColumn, worker: &DbWorker) {
-        self.sort = match self.sort {
-            Some(s) if s.col == col && s.ascending => Some(SortSpec {
-                col,
+    fn cycle_sort(&mut self, col_id: &str, worker: &DbWorker) {
+        self.sort = match &self.sort {
+            Some(s) if s.col_id == col_id && s.ascending => Some(SortSpec {
+                col_id: col_id.to_string(),
                 ascending: false,
             }),
-            Some(s) if s.col == col && !s.ascending => None,
+            Some(s) if s.col_id == col_id && !s.ascending => None,
             _ => Some(SortSpec {
-                col,
+                col_id: col_id.to_string(),
                 ascending: true,
             }),
         };
@@ -1289,17 +2120,33 @@ impl GridTabState {
 
     fn open_column_filter_popover(
         &mut self,
-        col: GridColumn,
+        col_idx: usize,
         anchor: Pos2,
         worker: &DbWorker,
+        cols: &[DynamicColumn],
     ) {
-        if self.popover.as_ref().is_some_and(|p| p.col == col) {
+        let Some(col) = cols.get(col_idx) else {
+            return;
+        };
+        if self
+            .popover
+            .as_ref()
+            .is_some_and(|p| p.col_id == col.internal_id)
+        {
             self.popover = None;
             return;
         }
+        let Some(target) = self.active_target.clone() else {
+            return;
+        };
         self.distinct_req_seq = self.distinct_req_seq.wrapping_add(1);
         let req_id = self.distinct_req_seq;
-        let existing = self.filter.columns.get(&col).cloned().unwrap_or_default();
+        let existing = self
+            .filter
+            .columns
+            .get(&col.internal_id)
+            .cloned()
+            .unwrap_or_default();
 
         let (select_all, checked_values, include_blanks, checklist_touched) =
             match &existing.selected_values {
@@ -1313,7 +2160,9 @@ impl GridTabState {
             };
 
         self.popover = Some(FilterPopoverState {
-            col,
+            col_id: col.internal_id.clone(),
+            display_name: format!("{} ({})", col.display_header, col.internal_id),
+            kind: col.inferred_kind,
             anchor,
             request_id: req_id,
             loading: true,
@@ -1330,11 +2179,13 @@ impl GridTabState {
             min_val: existing.min_val,
             max_val: existing.max_val,
             non_zero_only: existing.non_zero_only,
+            cell_type_filter: existing.cell_type_filter,
         });
 
         worker.send(WorkerRequest::QueryDistinct {
             request_id: req_id,
-            col,
+            target,
+            col_id: col.internal_id.clone(),
             filter: self.filter.clone(),
             search: String::new(),
         });
@@ -1344,7 +2195,7 @@ impl GridTabState {
         let Some(pop) = &self.popover else {
             return;
         };
-        let col = pop.col;
+        let col_id = pop.col_id.clone();
         let mut cf = ColumnFilter {
             text_contains: if pop.checklist_touched && !pop.select_all {
                 String::new()
@@ -1356,6 +2207,7 @@ impl GridTabState {
             min_val: pop.min_val.clone(),
             max_val: pop.max_val.clone(),
             non_zero_only: pop.non_zero_only,
+            cell_type_filter: pop.cell_type_filter,
         };
         if pop.checklist_touched && !pop.select_all {
             let mut vals: Vec<String> = pop.checked_values.iter().cloned().collect();
@@ -1363,9 +2215,9 @@ impl GridTabState {
             cf.selected_values = Some(vals);
         }
         if cf.is_empty() {
-            self.filter.clear_column(col);
+            self.filter.clear_column(&col_id);
         } else {
-            self.filter.columns.insert(col, cf);
+            self.filter.columns.insert(col_id, cf);
         }
         self.trigger_requery(worker);
     }
@@ -1374,7 +2226,6 @@ impl GridTabState {
         let Some(pop) = &mut self.popover else {
             return;
         };
-
         let mut auto_apply = false;
 
         if let Some(since) = pop.search_dirty_since {
@@ -1383,12 +2234,15 @@ impl GridTabState {
                 self.distinct_req_seq = self.distinct_req_seq.wrapping_add(1);
                 pop.request_id = self.distinct_req_seq;
                 pop.loading = true;
-                worker.send(WorkerRequest::QueryDistinct {
-                    request_id: pop.request_id,
-                    col: pop.col,
-                    filter: self.filter.clone(),
-                    search: pop.search_text.clone(),
-                });
+                if let Some(target) = self.active_target.clone() {
+                    worker.send(WorkerRequest::QueryDistinct {
+                        request_id: pop.request_id,
+                        target,
+                        col_id: pop.col_id.clone(),
+                        filter: self.filter.clone(),
+                        search: pop.search_text.clone(),
+                    });
+                }
                 auto_apply = true;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(40));
@@ -1404,13 +2258,19 @@ impl GridTabState {
             }
         }
 
-        let col = pop.col;
+        let col_id = pop.col_id.clone();
+        let display_name = pop.display_name.clone();
+        let kind = pop.kind;
         let just_opened = pop.just_opened;
         pop.just_opened = false;
         let screen_rect = ctx.screen_rect();
-        let pop_w = 276.0_f32;
-        let clamped_x = pop.anchor.x.min(screen_rect.right() - pop_w - 12.0).max(8.0);
-        let clamped_y = pop.anchor.y.min(screen_rect.bottom() - 360.0).max(42.0);
+        let pop_w = 285.0_f32;
+        let clamped_x = pop
+            .anchor
+            .x
+            .min(screen_rect.right() - pop_w - 12.0)
+            .max(8.0);
+        let clamped_y = pop.anchor.y.min(screen_rect.bottom() - 380.0).max(42.0);
 
         let mut close_pop = false;
         let mut clear_col = false;
@@ -1427,39 +2287,34 @@ impl GridTabState {
                 egui::Frame::new()
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.75)))
-                    .corner_radius(egui::CornerRadius::same(6))
+                    .corner_radius(6)
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(pop_w);
-
                         ui.horizontal(|ui| {
-                            ui.strong(format!("Filter: {}", col.display_name()));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(Align::Center),
-                                |ui| {
-                                    if ui.small_button("X").clicked() {
-                                        close_pop = true;
-                                    }
-                                },
-                            );
+                            ui.strong(format!("Filter: {display_name}"));
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("X").clicked() {
+                                    close_pop = true;
+                                }
+                            });
                         });
                         ui.separator();
 
-                        // Sort shortcuts
                         ui.horizontal(|ui| {
-                            if ui.small_button("Sort A-Z").clicked() {
+                            if ui.small_button("Sort Asc").clicked() {
                                 set_sort = Some(Some(SortSpec {
-                                    col,
+                                    col_id: col_id.clone(),
                                     ascending: true,
                                 }));
                             }
-                            if ui.small_button("Sort Z-A").clicked() {
+                            if ui.small_button("Sort Desc").clicked() {
                                 set_sort = Some(Some(SortSpec {
-                                    col,
+                                    col_id: col_id.clone(),
                                     ascending: false,
                                 }));
                             }
-                            if self.sort.is_some_and(|s| s.col == col)
+                            if self.sort.as_ref().is_some_and(|s| s.col_id == col_id)
                                 && ui.small_button("Clear Sort").clicked()
                             {
                                 set_sort = Some(None);
@@ -1467,12 +2322,11 @@ impl GridTabState {
                         });
                         ui.add_space(4.0);
 
-                        // Search box (auto-filters after 150ms)
                         ui.label(RichText::new("Search values:").color(TEXT_MUTED).size(11.5));
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut pop.search_text)
-                                    .hint_text("Type to filter automatically...")
+                                    .hint_text("Type to filter...")
                                     .desired_width(pop_w - 8.0),
                             )
                             .changed()
@@ -1480,8 +2334,7 @@ impl GridTabState {
                             pop.search_dirty_since = Some(Instant::now());
                         }
 
-                        // Type-aware range filters (auto-filter after 150ms / on toggle)
-                        if col.is_numeric() {
+                        if kind.is_numeric() {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Min:").size(11.5).color(TEXT_MUTED));
@@ -1511,40 +2364,11 @@ impl GridTabState {
                             {
                                 auto_apply = true;
                             }
-                        } else if col.is_date() {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("From:").size(11.5).color(TEXT_MUTED));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut pop.min_val)
-                                            .hint_text("YYYY-MM-DD")
-                                            .desired_width(82.0),
-                                    )
-                                    .changed()
-                                {
-                                    pop.range_dirty_since = Some(Instant::now());
-                                }
-                                ui.label(RichText::new("To:").size(11.5).color(TEXT_MUTED));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut pop.max_val)
-                                            .hint_text("YYYY-MM-DD")
-                                            .desired_width(82.0),
-                                    )
-                                    .changed()
-                                {
-                                    pop.range_dirty_since = Some(Instant::now());
-                                }
-                            });
                         }
 
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .checkbox(&mut pop.select_all, "(Select All)")
-                                .changed()
-                            {
+                            if ui.checkbox(&mut pop.select_all, "(Select All)").changed() {
                                 pop.checklist_touched = true;
                                 if pop.select_all {
                                     pop.checked_values =
@@ -1636,7 +2460,6 @@ impl GridTabState {
                     });
             });
 
-        // Close on click outside popover
         if !just_opened && ctx.input(|i| i.pointer.primary_pressed()) {
             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                 if !area_resp.response.rect.contains(pos) {
@@ -1651,18 +2474,15 @@ impl GridTabState {
             self.trigger_requery(worker);
             return;
         }
-
         if clear_col {
-            self.filter.clear_column(col);
+            self.filter.clear_column(&col_id);
             self.popover = None;
             self.trigger_requery(worker);
             return;
         }
-
         if auto_apply {
             self.apply_popover_filter(worker);
         }
-
         if close_pop {
             self.popover = None;
         }
@@ -1672,224 +2492,31 @@ impl GridTabState {
         let Some(range) = self.selection.range() else {
             return;
         };
-        let tsv = build_selection_tsv(range, self.cache_offset, &self.cached_rows);
+        let tsv = build_selection_tsv(
+            range,
+            self.cache_offset,
+            &self.cached_rows,
+            self.col_slice_start,
+        );
         if !tsv.is_empty() {
-            let stats = compute_selection_stats(range, self.cache_offset, &self.cached_rows);
-            copy_text_both(ctx, &tsv);
+            let cols = self.active_columns();
+            let stats = compute_selection_stats(
+                range,
+                self.cache_offset,
+                &self.cached_rows,
+                self.col_slice_start,
+                &cols,
+            );
+            ctx.copy_text(tsv);
             self.copied_range = Some(range);
             self.set_copy_flash(format!(
-                "Copied {} cell(s) (TSV)",
+                "Copied {} cell(s) (full precision TSV)",
                 format_count(stats.count as i64)
             ));
         }
     }
-
-    fn paste_from_clipboard(&mut self, worker: &DbWorker) {
-        let clip_text = match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-            Ok(t) => t,
-            Err(e) => {
-                self.set_copy_flash(format!("Clipboard read failed: {e}"));
-                return;
-            }
-        };
-        self.paste_text_into_grid(&clip_text, worker);
-    }
-
-    fn paste_text_into_grid(&mut self, clip_text: &str, worker: &DbWorker) {
-        let Some(range) = self.selection.range() else {
-            return;
-        };
-        let mut lines: Vec<&str> = clip_text.lines().collect();
-        while lines.last().is_some_and(|l| l.is_empty()) && lines.len() > 1 {
-            lines.pop();
-        }
-        if lines.is_empty() {
-            return;
-        }
-
-        let start_row = range.r_min;
-        let start_col = range.c_min;
-        let mut edits = Vec::new();
-
-        for (dr, line) in lines.iter().enumerate() {
-            let target_row_idx = start_row + dr;
-            let Some(gl_row) = self.cached_row_at(target_row_idx) else {
-                continue;
-            };
-            for (dc, val) in line.split('\t').enumerate() {
-                let target_col_idx = start_col + dc;
-                let Some(&col) = GridColumn::ALL.get(target_col_idx) else {
-                    continue;
-                };
-                if !col.is_editable() {
-                    continue;
-                }
-                edits.push(CellEdit {
-                    row_id: gl_row.row_id,
-                    col,
-                    old_raw: gl_row.cell_raw(col),
-                    new_raw: val.to_string(),
-                });
-            }
-        }
-
-        if edits.is_empty() {
-            self.set_copy_flash("Target cells are read-only metadata or outside viewport".into());
-            return;
-        }
-
-        // Apply locally right away for instant feedback
-        for edit in &edits {
-            if let Some(local_row) = self
-                .cached_rows
-                .iter_mut()
-                .find(|r| r.row_id == edit.row_id)
-            {
-                apply_raw_value_to_row(local_row, edit.col, &edit.new_raw);
-            }
-            self.session_overrides
-                .insert((edit.row_id, edit.col), edit.new_raw.clone());
-        }
-
-        self.undo_stack.push(edits.clone());
-
-        if self.db_is_writable {
-            worker.send(WorkerRequest::ApplyEdits {
-                edits,
-                is_undo: false,
-            });
-        } else {
-            self.set_copy_flash(format!(
-                "Pasted {} cell(s) (session overlay — Parquet is read-only)",
-                self.undo_stack.last().map(|v| v.len()).unwrap_or(0)
-            ));
-        }
-    }
-
-    fn undo_last_paste(&mut self, worker: &DbWorker) {
-        let Some(last) = self.undo_stack.pop() else {
-            return;
-        };
-        let revert_edits: Vec<CellEdit> = last
-            .into_iter()
-            .map(|e| CellEdit {
-                row_id: e.row_id,
-                col: e.col,
-                old_raw: e.new_raw,
-                new_raw: e.old_raw,
-            })
-            .collect();
-
-        for edit in &revert_edits {
-            if let Some(local_row) = self
-                .cached_rows
-                .iter_mut()
-                .find(|r| r.row_id == edit.row_id)
-            {
-                apply_raw_value_to_row(local_row, edit.col, &edit.new_raw);
-            }
-            self.session_overrides
-                .insert((edit.row_id, edit.col), edit.new_raw.clone());
-        }
-
-        if self.db_is_writable {
-            worker.send(WorkerRequest::ApplyEdits {
-                edits: revert_edits,
-                is_undo: true,
-            });
-        } else {
-            self.set_copy_flash(format!("Undid {} cell(s)", revert_edits.len()));
-        }
-    }
 }
 
-fn col_at_x(x: f32, ranges: &[Option<(f32, f32)>; 14]) -> Option<usize> {
-    let mut first_col: Option<(usize, f32)> = None;
-    let mut last_col: Option<(usize, f32)> = None;
-    for (idx, item) in ranges.iter().enumerate() {
-        let Some((left, right)) = *item else {
-            continue;
-        };
-        if x >= left && x <= right {
-            return Some(idx);
-        }
-        if first_col.is_none_or(|(_, l)| left < l) {
-            first_col = Some((idx, left));
-        }
-        if last_col.is_none_or(|(_, r)| right > r) {
-            last_col = Some((idx, right));
-        }
-    }
-    if let Some((idx, left)) = first_col {
-        if x < left {
-            return Some(idx);
-        }
-    }
-    last_col.map(|(idx, _)| idx)
-}
-
-fn copy_text_both(ctx: &egui::Context, text: &str) {
-    ctx.copy_text(text.to_string());
-}
-
-fn apply_overlay_to_row(row: &mut GlRow, overrides: &HashMap<(i64, GridColumn), String>) {
-    for &col in &GridColumn::ALL {
-        if let Some(raw) = overrides.get(&(row.row_id, col)) {
-            apply_raw_value_to_row(row, col, raw);
-        }
-    }
-}
-
-fn apply_raw_value_to_row(row: &mut GlRow, col: GridColumn, raw: &str) {
-    let opt_str = || -> Option<String> {
-        let t = raw.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t.to_string())
-        }
-    };
-    match col {
-        GridColumn::PostingDate => {
-            row.posting_date = match parse_clean_date_str(raw) {
-                DateParse::Normalized(d) => Some(d),
-                DateParse::Null => None,
-                DateParse::Dirty(s) => s,
-            };
-        }
-        GridColumn::JournalId => row.journal_id = opt_str(),
-        GridColumn::AccountCode => row.account_code = opt_str(),
-        GridColumn::AccountName => row.account_name = opt_str(),
-        GridColumn::CostCenter => row.cost_center = opt_str().map(|s| s.to_ascii_uppercase()),
-        GridColumn::Currency => row.currency = opt_str().map(|s| s.to_ascii_uppercase()),
-        GridColumn::Debit => {
-            if let NumericParse::Value(v) = parse_clean_number_str(raw) {
-                row.debit = Some(v);
-            } else if matches!(parse_clean_number_str(raw), NumericParse::Null) {
-                row.debit = None;
-            }
-        }
-        GridColumn::Credit => {
-            if let NumericParse::Value(v) = parse_clean_number_str(raw) {
-                row.credit = Some(v);
-            } else if matches!(parse_clean_number_str(raw), NumericParse::Null) {
-                row.credit = None;
-            }
-        }
-        GridColumn::FxRate => {
-            if let NumericParse::Value(v) = parse_clean_number_str(raw) {
-                row.fx_rate = Some(v);
-            } else if matches!(parse_clean_number_str(raw), NumericParse::Null) {
-                row.fx_rate = None;
-            }
-        }
-        GridColumn::Memo => row.memo = opt_str(),
-        GridColumn::RowId | GridColumn::SourceFile | GridColumn::SheetName | GridColumn::RowNum => {
-        }
-    }
-}
-
-/// Scales auto-scroll speed smoothly based on how far the pointer is dragged past an edge.
 fn autoscroll_pace(overshoot: f32) -> (usize, u128) {
     if overshoot <= 24.0 {
         (1, 95)
@@ -1899,15 +2526,5 @@ fn autoscroll_pace(overshoot: f32) -> (usize, u128) {
         (2, 40)
     } else {
         (4, 35)
-    }
-}
-
-fn reveal_in_explorer(path: &Path) {
-    if let Ok(abs) = std::fs::canonicalize(path) {
-        let s = abs.to_string_lossy();
-        let cleaned = s.strip_prefix(r"\\?\").unwrap_or(&s);
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{cleaned}"))
-            .spawn();
     }
 }
