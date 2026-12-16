@@ -22,6 +22,16 @@ impl ValidationStatus {
             Self::Fail => "FAIL",
         }
     }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("PASS") {
+            Self::Pass
+        } else if s.eq_ignore_ascii_case("WARNING") {
+            Self::Warning
+        } else {
+            Self::Fail
+        }
+    }
 }
 
 /// Sample cell recorded during streaming ingest for source-to-import reconciliation.
@@ -39,6 +49,8 @@ pub struct CellSampleCheck {
 pub struct SheetReconcileInput {
     pub sheet_id: i64,
     pub workbook_name: String,
+    #[serde(default)]
+    pub workbook_path: Option<PathBuf>,
     pub sheet_name: String,
     pub sheet_index: usize,
     pub raw_table_name: String,
@@ -67,6 +79,8 @@ pub struct SheetReconcileInput {
 pub struct SheetAuditRecord {
     pub sheet_id: i64,
     pub workbook_name: String,
+    #[serde(default)]
+    pub workbook_path: Option<PathBuf>,
     pub sheet_name: String,
     pub sheet_index: usize,
     pub declared_dimension: Option<String>,
@@ -240,6 +254,7 @@ pub fn reconcile_sheet(conn: &Connection, input: &SheetReconcileInput) -> Result
         return Ok(SheetAuditRecord {
             sheet_id: input.sheet_id,
             workbook_name: input.workbook_name.clone(),
+            workbook_path: input.workbook_path.clone(),
             sheet_name: input.sheet_name.clone(),
             sheet_index: input.sheet_index,
             declared_dimension: input.declared_dimension.clone(),
@@ -411,6 +426,7 @@ pub fn reconcile_sheet(conn: &Connection, input: &SheetReconcileInput) -> Result
     Ok(SheetAuditRecord {
         sheet_id: input.sheet_id,
         workbook_name: input.workbook_name.clone(),
+        workbook_path: input.workbook_path.clone(),
         sheet_name: input.sheet_name.clone(),
         sheet_index: input.sheet_index,
         declared_dimension: input.declared_dimension.clone(),

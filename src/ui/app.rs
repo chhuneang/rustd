@@ -35,8 +35,22 @@ impl RustdApp {
     fn drain_worker(&mut self) {
         while let Some(resp) = self.worker.try_recv() {
             match resp {
-                WorkerResponse::DbOpened { path, result } => {
-                    self.grid_tab.on_db_opened(&self.worker, path, result);
+                WorkerResponse::DbOpened {
+                    path,
+                    result,
+                    saved_report,
+                } => {
+                    self.grid_tab.on_db_opened(&self.worker, path.clone(), result);
+                    if let Some(rep) = saved_report {
+                        let keep_existing_session_report = self
+                            .import_tab
+                            .report
+                            .as_ref()
+                            .is_some_and(|r| r.output_path == path && r.elapsed_secs > 0.0);
+                        if !keep_existing_session_report {
+                            self.import_tab.load_existing_db_report(path, *rep);
+                        }
+                    }
                 }
                 WorkerResponse::SummaryReady {
                     query_id,
@@ -98,7 +112,10 @@ impl eframe::App for RustdApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker();
 
-        match self.import_tab.poll_progress() {
+        match self.import_tab.poll_progress(ctx) {
+            ImportAction::PrepareRepairDb(ack_tx) => {
+                self.grid_tab.close_db_and_ack(&self.worker, ack_tx);
+            }
             ImportAction::LoadDbAndNotify(db_path) => {
                 self.grid_tab.open_db(&self.worker, db_path);
             }
@@ -168,6 +185,9 @@ impl eframe::App for RustdApp {
                     .show(ctx, |ui| match self.import_tab.ui(ui, ctx) {
                         ImportAction::PrepareWriteDb => {
                             self.grid_tab.close_db(&self.worker);
+                        }
+                        ImportAction::PrepareRepairDb(ack_tx) => {
+                            self.grid_tab.close_db_and_ack(&self.worker, ack_tx);
                         }
                         ImportAction::LoadDbAndNotify(db_path) => {
                             self.grid_tab.open_db(&self.worker, db_path);

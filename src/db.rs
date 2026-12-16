@@ -1,11 +1,17 @@
 use anyhow::{bail, Context, Result};
 use duckdb::{params, types::Value as DuckValue, Connection, ToSql};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::audit::{
+    AuditSchemaGroupSummary, ImportAuditReport, SheetAuditRecord, ValidationStatus,
+};
 use crate::grid_selection::{CellRange, SelectionStats};
-use crate::ingest::{create_optional_gl_view_if_mapped, duckdb_path_literal};
+use crate::ingest::{
+    create_optional_gl_view_if_mapped, default_sharded_dir_for, derive_log_path,
+    duckdb_path_literal, ensure_parquet_extension_ready,
+};
 use crate::schema::{
     ActiveDatasetTarget, CanonicalCol, CellInspectorInfo, ColumnKind, DatasetCatalog,
     DynamicColumn, GridRow, SchemaGroupEntry, SheetCatalogEntry, WorkbookCatalogEntry,
@@ -104,17 +110,37 @@ pub struct SortSpec {
     pub ascending: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OptionalGlTotals {
-    pub sum_debit: f64,
-    pub sum_credit: f64,
-    pub net: f64,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManualTotalsRequest {
+    pub sum_cols: Vec<String>,
+    pub net_pair: Option<(String, String)>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone)]
+pub struct ColumnSumStat {
+    pub col_id: String,
+    pub sum: f64,
+    pub numeric_count: i64,
+    pub non_empty_count: i64,
+    pub skipped_non_numeric: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetTotalStat {
+    pub col_a: String,
+    pub col_b: String,
+    pub sum_a: f64,
+    pub sum_b: f64,
+    pub net: f64,
+    pub skipped_a: i64,
+    pub skipped_b: i64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SummaryStats {
     pub row_count: i64,
-    pub optional_gl_totals: Option<OptionalGlTotals>,
+    pub column_sums: Vec<ColumnSumStat>,
+    pub net_total: Option<NetTotalStat>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +178,7 @@ pub fn open_dataset_connection(path: &Path) -> Result<(Connection, DatasetCatalo
         .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
 
     if is_parquet {
+        ensure_parquet_extension_ready()?;
         let conn = Connection::open_in_memory().context("opening in-memory DuckDB for Parquet")?;
         let escaped = duckdb_path_literal(path);
         conn.execute_batch(&format!(
@@ -176,6 +203,9 @@ pub fn open_dataset_connection(path: &Path) -> Result<(Connection, DatasetCatalo
 
     if has_v3_catalog {
         let catalog = load_v3_catalog(&conn)?;
+        if catalog.output_format == "sharded_parquet" {
+            let _ = ensure_parquet_extension_ready();
+        }
         Ok((conn, catalog))
     } else {
         let mut table_names = Vec::new();
@@ -673,6 +703,7 @@ pub fn query_dataset_summary(
     catalog: &DatasetCatalog,
     target: &ActiveDatasetTarget,
     filter: &GridFilter,
+    manual_totals: &ManualTotalsRequest,
 ) -> Result<SummaryResult> {
     let t0 = Instant::now();
     let (relation, cols, has_combined_meta, is_external) =
@@ -680,59 +711,98 @@ pub fn query_dataset_summary(
     let (where_sql, params) = build_where_clause(filter, &cols, has_combined_meta, is_external);
     let rel_ident = quote_ident(&relation);
 
-    let debit_col = cols
-        .iter()
-        .find(|c| c.optional_gl_role == Some(CanonicalCol::Debit))
-        .map(|c| quote_ident(&c.internal_id));
-    let credit_col = cols
-        .iter()
-        .find(|c| c.optional_gl_role == Some(CanonicalCol::Credit))
-        .map(|c| quote_ident(&c.internal_id));
+    let valid_col_ids: std::collections::HashSet<&str> =
+        cols.iter().map(|c| c.internal_id.as_str()).collect();
+
+    let mut unique_cols = Vec::<String>::new();
+    let mut seen_cols = std::collections::HashSet::<String>::new();
+    for cid in &manual_totals.sum_cols {
+        if valid_col_ids.contains(cid.as_str()) && seen_cols.insert(cid.clone()) {
+            unique_cols.push(cid.clone());
+        }
+    }
+    let valid_net = manual_totals
+        .net_pair
+        .as_ref()
+        .filter(|(a, b)| valid_col_ids.contains(a.as_str()) && valid_col_ids.contains(b.as_str()))
+        .cloned();
+    if let Some((ref a, ref b)) = valid_net {
+        if seen_cols.insert(a.clone()) {
+            unique_cols.push(a.clone());
+        }
+        if seen_cols.insert(b.clone()) {
+            unique_cols.push(b.clone());
+        }
+    }
 
     let refs = as_sql_refs(&params);
 
-    let stats = if debit_col.is_some() || credit_col.is_some() {
-        let dr_expr = debit_col
-            .as_deref()
-            .map(|c| {
-                format!(
-                    "COALESCE(SUM(TRY_CAST(REPLACE(REPLACE(REPLACE({c}, ',', ''), '$', ''), ' ', '') AS DOUBLE)), 0.0)::DOUBLE"
-                )
-            })
-            .unwrap_or_else(|| "0.0::DOUBLE".to_string());
-        let cr_expr = credit_col
-            .as_deref()
-            .map(|c| {
-                format!(
-                    "COALESCE(SUM(TRY_CAST(REPLACE(REPLACE(REPLACE({c}, ',', ''), '$', ''), ' ', '') AS DOUBLE)), 0.0)::DOUBLE"
-                )
-            })
-            .unwrap_or_else(|| "0.0::DOUBLE".to_string());
-        let sql =
-            format!("SELECT COUNT(*)::BIGINT, {dr_expr}, {cr_expr} FROM {rel_ident} {where_sql}");
-        let mut stmt = conn.prepare(&sql)?;
-        stmt.query_row(refs.as_slice(), |r| {
-            let row_count: i64 = r.get(0)?;
-            let sum_debit: f64 = r.get(1)?;
-            let sum_credit: f64 = r.get(2)?;
-            Ok(SummaryStats {
-                row_count,
-                optional_gl_totals: Some(OptionalGlTotals {
-                    sum_debit,
-                    sum_credit,
-                    net: sum_debit - sum_credit,
-                }),
-            })
-        })?
-    } else {
-        let sql = format!("SELECT COUNT(*)::BIGINT FROM {rel_ident} {where_sql}");
-        let mut stmt = conn.prepare(&sql)?;
-        let row_count: i64 = stmt.query_row(refs.as_slice(), |r| r.get(0))?;
-        SummaryStats {
-            row_count,
-            optional_gl_totals: None,
+    let mut select_exprs = vec!["COUNT(*)::BIGINT".to_string()];
+    for cid in &unique_cols {
+        let ident = quote_ident(cid);
+        let cleaned = format!(
+            "NULLIF(REPLACE(REPLACE(REPLACE(TRIM(CAST({ident} AS VARCHAR)), ',', ''), '$', ''), ' ', ''), '')"
+        );
+        let parsed = format!("TRY_CAST({cleaned} AS DOUBLE)");
+        select_exprs.push(format!("COALESCE(SUM({parsed}), 0.0)::DOUBLE"));
+        select_exprs.push(format!("COUNT({parsed})::BIGINT"));
+        select_exprs.push(format!(
+            "COUNT(NULLIF(TRIM(CAST({ident} AS VARCHAR)), ''))::BIGINT"
+        ));
+    }
+
+    let sql = format!(
+        "SELECT {} FROM {rel_ident} {where_sql}",
+        select_exprs.join(", ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let stats = stmt.query_row(refs.as_slice(), |r| {
+        let row_count: i64 = r.get(0)?;
+        let mut by_col = HashMap::<String, ColumnSumStat>::new();
+        for (idx, cid) in unique_cols.iter().enumerate() {
+            let base = 1 + idx * 3;
+            let sum: f64 = r.get(base)?;
+            let numeric_count: i64 = r.get(base + 1)?;
+            let non_empty_count: i64 = r.get(base + 2)?;
+            let skipped_non_numeric = (non_empty_count - numeric_count).max(0);
+            by_col.insert(
+                cid.clone(),
+                ColumnSumStat {
+                    col_id: cid.clone(),
+                    sum,
+                    numeric_count,
+                    non_empty_count,
+                    skipped_non_numeric,
+                },
+            );
         }
-    };
+
+        let mut column_sums = Vec::new();
+        for cid in &manual_totals.sum_cols {
+            if let Some(st) = by_col.get(cid) {
+                column_sums.push(st.clone());
+            }
+        }
+        let net_total = valid_net.as_ref().and_then(|(a, b)| {
+            let sa = by_col.get(a)?;
+            let sb = by_col.get(b)?;
+            Some(NetTotalStat {
+                col_a: a.clone(),
+                col_b: b.clone(),
+                sum_a: sa.sum,
+                sum_b: sb.sum,
+                net: sa.sum - sb.sum,
+                skipped_a: sa.skipped_non_numeric,
+                skipped_b: sb.skipped_non_numeric,
+            })
+        });
+
+        Ok(SummaryStats {
+            row_count,
+            column_sums,
+            net_total,
+        })
+    })?;
 
     Ok(SummaryResult {
         stats,
@@ -1374,6 +1444,7 @@ pub fn export_dataset_parquet(
     sort: Option<&SortSpec>,
     path: &Path,
 ) -> Result<u64> {
+    ensure_parquet_extension_ready()?;
     let (relation, cols, has_combined_meta, is_external) =
         resolve_target_relation(catalog, target)?;
     let (where_sql, params) = build_where_clause(filter, &cols, has_combined_meta, is_external);
@@ -1442,6 +1513,213 @@ fn build_inline_where_for_copy(
         }
     }
     (out, ())
+}
+
+/// Loads the persisted Step 7 audit report from an existing v3 `.duckdb` dataset (or `None` for external DBs).
+pub fn load_saved_audit_report(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<Option<ImportAuditReport>> {
+    let has_audit: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name IN ('_rustd_audit_sheets', '_rustd_sheets', '_rustd_meta')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        >= 3;
+    if !has_audit {
+        return Ok(None);
+    }
+
+    let mut meta = HashMap::<String, String>::new();
+    {
+        let mut stmt = conn.prepare("SELECT key, value FROM _rustd_meta")?;
+        let mut iter = stmt.query([])?;
+        while let Some(r) = iter.next()? {
+            if let (Ok(k), Ok(Some(v))) = (r.get::<_, String>(0), r.get::<_, Option<String>>(1)) {
+                meta.insert(k, v);
+            }
+        }
+    }
+    let output_format = meta
+        .get("output_format")
+        .cloned()
+        .unwrap_or_else(|| "duckdb".to_string());
+
+    let sharded_dir = if output_format == "sharded_parquet" {
+        let from_meta = meta.get("sharded_parquet_dir").map(PathBuf::from);
+        let from_glob: Option<PathBuf> = if from_meta.is_none() {
+            conn.query_row(
+                "SELECT parquet_glob FROM _rustd_sheets WHERE parquet_glob IS NOT NULL LIMIT 1",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .and_then(|g| {
+                let q1 = g.find('\'')?;
+                let rest = &g[q1 + 1..];
+                let q2 = rest.find('\'')?;
+                PathBuf::from(&rest[..q2])
+                    .parent()?
+                    .parent()?
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
+        } else {
+            None
+        };
+        Some(
+            from_meta
+                .or(from_glob)
+                .unwrap_or_else(|| default_sharded_dir_for(db_path)),
+        )
+    } else {
+        None
+    };
+
+    let mut sheets = Vec::<SheetAuditRecord>::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT a.sheet_id, a.workbook_name, w.file_path, a.sheet_name, \
+                    COALESCE(s.sheet_index, 0)::BIGINT, \
+                    a.declared_dimension, a.observed_dimension, \
+                    a.original_row_count, a.imported_row_count, \
+                    COALESCE(s.data_rows, 0)::BIGINT, \
+                    a.original_col_count, a.imported_col_count, \
+                    a.original_non_empty_cells, a.imported_non_empty_cells, \
+                    a.original_formula_cells, a.imported_formula_cells, \
+                    a.error_cell_count, a.cells_verified, \
+                    a.mismatches_json, a.unsupported_features_json, a.conversion_warnings_json, \
+                    a.import_error, a.validation_status \
+             FROM _rustd_audit_sheets a \
+             LEFT JOIN _rustd_sheets s ON a.sheet_id = s.sheet_id \
+             LEFT JOIN _rustd_workbooks w ON s.workbook_id = w.workbook_id \
+             ORDER BY a.sheet_id",
+        )?;
+        let mut iter = stmt.query([])?;
+        while let Some(r) = iter.next()? {
+            let mismatches_json: String = r.get(18)?;
+            let unsup_json: String = r.get(19)?;
+            let warn_json: String = r.get(20)?;
+            let status_str: String = r.get(22)?;
+            let wb_path_str: Option<String> = r.get(2)?;
+            sheets.push(SheetAuditRecord {
+                sheet_id: r.get(0)?,
+                workbook_name: r.get(1)?,
+                workbook_path: wb_path_str.map(PathBuf::from),
+                sheet_name: r.get(3)?,
+                sheet_index: r.get::<_, i64>(4)?.max(0) as usize,
+                declared_dimension: r.get(5)?,
+                observed_dimension: r.get(6)?,
+                original_row_count: r.get::<_, i64>(7)?.max(0) as u64,
+                imported_row_count: r.get::<_, i64>(8)?.max(0) as u64,
+                data_row_count: r.get::<_, i64>(9)?.max(0) as u64,
+                original_col_count: r.get::<_, i64>(10)?.max(0) as usize,
+                imported_col_count: r.get::<_, i64>(11)?.max(0) as usize,
+                original_non_empty_cells: r.get::<_, i64>(12)?.max(0) as u64,
+                imported_non_empty_cells: r.get::<_, i64>(13)?.max(0) as u64,
+                original_formula_cells: r.get::<_, i64>(14)?.max(0) as u64,
+                imported_formula_cells: r.get::<_, i64>(15)?.max(0) as u64,
+                error_cell_count: r.get::<_, i64>(16)?.max(0) as u64,
+                cells_verified: r.get::<_, i64>(17)?.max(0) as usize,
+                mismatches: serde_json::from_str(&mismatches_json).unwrap_or_default(),
+                unsupported_features: serde_json::from_str(&unsup_json).unwrap_or_default(),
+                conversion_warnings: serde_json::from_str(&warn_json).unwrap_or_default(),
+                import_error: r.get(21)?,
+                reused_cached_shard: false,
+                validation_status: ValidationStatus::from_str_lossy(&status_str),
+            });
+        }
+    }
+
+    let mut schema_groups = Vec::<AuditSchemaGroupSummary>::new();
+    {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT group_id, group_name, view_name, sheet_count, column_count FROM _rustd_schema_groups ORDER BY group_id",
+        ) {
+            if let Ok(mut iter) = stmt.query([]) {
+                while let Ok(Some(r)) = iter.next() {
+                    schema_groups.push(AuditSchemaGroupSummary {
+                        group_id: r.get(0)?,
+                        group_name: r.get(1)?,
+                        view_name: r.get(2)?,
+                        sheet_count: r.get::<_, i64>(3)?.max(0) as usize,
+                        column_count: r.get::<_, i64>(4)?.max(0) as usize,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut passed = 0usize;
+    let mut warned = 0usize;
+    let mut failed = 0usize;
+    let mut total_rows = 0u64;
+    let mut total_data_rows = 0u64;
+    let mut total_cells = 0u64;
+    let mut total_formulas = 0u64;
+    let mut total_errors = 0u64;
+    let mut wb_names = BTreeSet::new();
+
+    for s in &sheets {
+        wb_names.insert(s.workbook_name.clone());
+        match s.validation_status {
+            ValidationStatus::Pass => passed += 1,
+            ValidationStatus::Warning => warned += 1,
+            ValidationStatus::Fail => failed += 1,
+        }
+        total_rows += s.imported_row_count;
+        total_data_rows += s.data_row_count;
+        total_cells += s.imported_non_empty_cells;
+        total_formulas += s.imported_formula_cells;
+        total_errors += s.error_cell_count;
+    }
+
+    let overall_status = if failed > 0 {
+        ValidationStatus::Fail
+    } else if warned > 0 {
+        ValidationStatus::Warning
+    } else {
+        ValidationStatus::Pass
+    };
+
+    let mut output_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    if let Some(ref sdir) = sharded_dir {
+        for entry in walkdir::WalkDir::new(sdir).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                output_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+
+    Ok(Some(ImportAuditReport {
+        overall_status,
+        cancelled: false,
+        fatal_error: None,
+        total_workbooks: wb_names.len(),
+        total_sheets: sheets.len(),
+        passed_sheets: passed,
+        warning_sheets: warned,
+        failed_sheets: failed,
+        total_rows,
+        total_data_rows,
+        total_non_empty_cells: total_cells,
+        total_formula_cells: total_formulas,
+        total_error_cells: total_errors,
+        reused_shards: 0,
+        elapsed_secs: 0.0,
+        rows_per_sec: 0.0,
+        peak_rss_bytes: None,
+        output_path: db_path.to_path_buf(),
+        output_bytes,
+        output_format,
+        sharded_parquet_dir: sharded_dir,
+        log_path: derive_log_path(db_path),
+        sheets,
+        schema_groups,
+    }))
 }
 
 #[cfg(test)]

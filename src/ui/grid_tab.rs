@@ -1,18 +1,21 @@
 use eframe::egui::{self, Align, Color32, Pos2, Rect, RichText, Stroke};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::db::{
-    ColumnFilter, DistinctValueItem, GridFilter, SortSpec, SqlAnalysisResult, SummaryStats,
+    ColumnFilter, DistinctValueItem, GridFilter, ManualTotalsRequest, SortSpec, SqlAnalysisResult,
+    SummaryStats,
 };
 use crate::grid_selection::{
     build_selection_tsv, compute_selection_stats, CellCoord, CellRange, GridSelection,
     SelectionStats,
 };
 use crate::schema::{
-    format_count, format_money, format_raw_f64, ActiveDatasetTarget, CanonicalCol,
-    CellInspectorInfo, ColumnKind, DatasetCatalog, DynamicColumn, GridRow,
+    format_clean_excel_number, format_count, format_money, format_raw_f64, ActiveDatasetTarget,
+    CanonicalCol, CellInspectorInfo, ColumnKind, DatasetCatalog, DynamicColumn, GridRow,
 };
 use crate::theme::{
     self, ACCENT, BG_APP, BG_ELEVATED, BG_ROW_HOVER, BG_ROW_STRIPE, BG_SURFACE, BORDER, DANGER,
@@ -69,12 +72,25 @@ pub struct GridTabState {
     pub show_sql_drawer: bool,
     pub show_gl_roles_drawer: bool,
     pub show_search_cols_popup: bool,
+    pub clean_numbers_display: bool,
+
+    pub explorer_search: String,
+    pub explorer_failed_only: bool,
 
     pub filter: GridFilter,
     pub sort: Option<SortSpec>,
     pub filter_dirty_since: Option<Instant>,
     pub query_id: u64,
+    pub summary_query_id: u64,
     pub last_query_ms: f64,
+
+    manual_sum_cols: Vec<ManualColRef>,
+    manual_net_pair: Option<(ManualColRef, ManualColRef)>,
+    show_sum_picker: bool,
+    sum_picker_search: String,
+    show_net_picker: bool,
+    net_draft_a: Option<String>,
+    net_draft_b: Option<String>,
 
     pub summary: SummaryStats,
     pub summary_loading: bool,
@@ -134,11 +150,22 @@ impl Default for GridTabState {
             show_sql_drawer: false,
             show_gl_roles_drawer: false,
             show_search_cols_popup: false,
+            clean_numbers_display: false,
+            explorer_search: String::new(),
+            explorer_failed_only: false,
             filter: GridFilter::default(),
             sort: None,
             filter_dirty_since: None,
             query_id: 1,
+            summary_query_id: 1,
             last_query_ms: 0.0,
+            manual_sum_cols: Vec::new(),
+            manual_net_pair: None,
+            show_sum_picker: false,
+            sum_picker_search: String::new(),
+            show_net_picker: false,
+            net_draft_a: None,
+            net_draft_b: None,
             summary: SummaryStats::default(),
             summary_loading: false,
             page_offset: 0,
@@ -196,6 +223,16 @@ impl GridTabState {
         self.cell_inspector = None;
         self.clear_cache_and_selection();
         worker.send(WorkerRequest::CloseDb);
+    }
+
+    pub fn close_db_and_ack(&mut self, worker: &DbWorker, ack: Sender<()>) {
+        self.db_ready = false;
+        self.catalog = None;
+        self.active_target = None;
+        self.popover = None;
+        self.cell_inspector = None;
+        self.clear_cache_and_selection();
+        worker.send(WorkerRequest::CloseDbAndAck(ack));
     }
 
     pub fn on_db_opened(
@@ -271,6 +308,26 @@ impl GridTabState {
         self.col_slice_start = 0;
         self.col_slice_count = COL_CACHE_WINDOW;
         self.sync_columns_and_draft_for_active();
+
+        // Carry over manual SUM / Net columns when the newly selected target has matching header names
+        let cols = self.active_columns();
+        let mut carried_sums = Vec::new();
+        let mut seen_sum_ids = HashSet::new();
+        for prev in &self.manual_sum_cols {
+            if let Some(resolved) = resolve_col_ref(prev, &cols) {
+                if seen_sum_ids.insert(resolved.internal_id.clone()) {
+                    carried_sums.push(resolved);
+                }
+            }
+        }
+        self.manual_sum_cols = carried_sums;
+        self.manual_net_pair = self.manual_net_pair.as_ref().and_then(|(a, b)| {
+            Some((resolve_col_ref(a, &cols)?, resolve_col_ref(b, &cols)?))
+        });
+        self.show_sum_picker = false;
+        self.show_net_picker = false;
+        self.net_draft_a = None;
+        self.net_draft_b = None;
 
         if self.sql_input.trim().is_empty() || self.sql_input.contains("FROM \"") {
             let rel_name = self
@@ -371,7 +428,7 @@ impl GridTabState {
         elapsed_ms: f64,
         result: Result<SummaryStats, String>,
     ) {
-        if query_id != self.query_id {
+        if query_id != self.summary_query_id {
             return;
         }
         self.summary_loading = false;
@@ -495,6 +552,37 @@ impl GridTabState {
         self.last_inspected_coord = None;
     }
 
+    fn build_manual_totals_request(&self) -> ManualTotalsRequest {
+        ManualTotalsRequest {
+            sum_cols: self
+                .manual_sum_cols
+                .iter()
+                .map(|c| c.internal_id.clone())
+                .collect(),
+            net_pair: self
+                .manual_net_pair
+                .as_ref()
+                .map(|(a, b)| (a.internal_id.clone(), b.internal_id.clone())),
+        }
+    }
+
+    pub fn trigger_summary_only(&mut self, worker: &DbWorker) {
+        let Some(target) = self.active_target.clone() else {
+            return;
+        };
+        if !self.db_ready {
+            return;
+        }
+        self.summary_query_id = self.summary_query_id.wrapping_add(1);
+        self.summary_loading = true;
+        worker.send(WorkerRequest::QuerySummary {
+            query_id: self.summary_query_id,
+            target,
+            filter: self.filter.clone(),
+            manual_totals: self.build_manual_totals_request(),
+        });
+    }
+
     pub fn trigger_requery(&mut self, worker: &DbWorker) {
         let Some(target) = self.active_target.clone() else {
             return;
@@ -503,15 +591,17 @@ impl GridTabState {
             return;
         }
         self.query_id = self.query_id.wrapping_add(1);
+        self.summary_query_id = self.summary_query_id.wrapping_add(1);
         self.filter_dirty_since = None;
         self.summary_loading = true;
         self.page_offset = 0;
         self.clear_cache_and_selection();
 
         worker.send(WorkerRequest::QuerySummary {
-            query_id: self.query_id,
+            query_id: self.summary_query_id,
             target: target.clone(),
             filter: self.filter.clone(),
+            manual_totals: self.build_manual_totals_request(),
         });
         let cs = self.col_slice_start;
         let cc = self.col_slice_count.max(COL_CACHE_WINDOW);
@@ -664,17 +754,81 @@ impl GridTabState {
             ui.add_space(4.0);
         }
 
+        let failed_cnt = cat
+            .sheets
+            .iter()
+            .filter(|s| s.validation_status == "FAIL")
+            .count();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.explorer_search)
+                    .hint_text("Filter sheets...")
+                    .desired_width(if failed_cnt > 0 { 115.0 } else { 185.0 }),
+            );
+            if !self.explorer_search.is_empty() && ui.small_button("×").clicked() {
+                self.explorer_search.clear();
+            }
+            if failed_cnt > 0 {
+                let chip = egui::Button::new(
+                    RichText::new(format!("Fail ({failed_cnt})"))
+                        .color(if self.explorer_failed_only {
+                            Color32::WHITE
+                        } else {
+                            DANGER
+                        })
+                        .size(11.0)
+                        .strong(),
+                )
+                .fill(if self.explorer_failed_only {
+                    DANGER
+                } else {
+                    DANGER.gamma_multiply(0.15)
+                });
+                if ui.add(chip).clicked() {
+                    self.explorer_failed_only = !self.explorer_failed_only;
+                }
+            } else {
+                self.explorer_failed_only = false;
+            }
+        });
+        ui.add_space(4.0);
+
+        let search_q = self.explorer_search.trim().to_ascii_lowercase();
+        let filtered_sheets: Vec<_> = cat
+            .sheets
+            .iter()
+            .filter(|s| {
+                if self.explorer_failed_only && s.validation_status != "FAIL" {
+                    return false;
+                }
+                if search_q.is_empty() {
+                    return true;
+                }
+                s.workbook_name.to_ascii_lowercase().contains(&search_q)
+                    || s.sheet_name.to_ascii_lowercase().contains(&search_q)
+            })
+            .collect();
+
         egui::ScrollArea::vertical()
             .id_salt("explorer_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let hdr_txt = if filtered_sheets.len() == cat.sheets.len() {
+                    format!("Worksheets ({})", cat.sheets.len())
+                } else {
+                    format!(
+                        "Worksheets ({}/{})",
+                        filtered_sheets.len(),
+                        cat.sheets.len()
+                    )
+                };
                 ui.label(
-                    RichText::new(format!("Worksheets ({})", cat.sheets.len()))
+                    RichText::new(hdr_txt)
                         .color(TEXT_MUTED)
                         .size(11.5)
                         .strong(),
                 );
-                for s in &cat.sheets {
+                for s in filtered_sheets {
                     let target = if cat.is_legacy_or_external {
                         ActiveDatasetTarget::ExternalTable {
                             table_name: s.raw_table_name.clone(),
@@ -716,28 +870,38 @@ impl GridTabState {
                     }
                 }
 
-                if !cat.schema_groups.is_empty() {
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "Optional Combined Schemas ({})",
-                            cat.schema_groups.len()
-                        ))
-                        .color(ACCENT)
-                        .size(11.5)
-                        .strong(),
-                    );
-                    for g in &cat.schema_groups {
-                        let target = ActiveDatasetTarget::CombinedGroup {
-                            group_id: g.group_id,
-                        };
-                        let selected = self.active_target.as_ref() == Some(&target);
-                        if ui
-                            .selectable_label(selected, RichText::new(&g.group_name).size(11.5))
-                            .clicked()
-                        {
-                            self.select_target(worker, target);
+                if !cat.schema_groups.is_empty() && !self.explorer_failed_only {
+                    let filtered_groups: Vec<_> = cat
+                        .schema_groups
+                        .iter()
+                        .filter(|g| {
+                            search_q.is_empty()
+                                || g.group_name.to_ascii_lowercase().contains(&search_q)
+                        })
+                        .collect();
+                    if !filtered_groups.is_empty() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "Optional Combined Schemas ({})",
+                                filtered_groups.len()
+                            ))
+                            .color(ACCENT)
+                            .size(11.5)
+                            .strong(),
+                        );
+                        for g in filtered_groups {
+                            let target = ActiveDatasetTarget::CombinedGroup {
+                                group_id: g.group_id,
+                            };
+                            let selected = self.active_target.as_ref() == Some(&target);
+                            if ui
+                                .selectable_label(selected, RichText::new(&g.group_name).size(11.5))
+                                .clicked()
+                            {
+                                self.select_target(worker, target);
+                            }
                         }
                     }
                 }
@@ -832,6 +996,120 @@ impl GridTabState {
         cols: &[DynamicColumn],
     ) {
         let (title, badge) = self.active_title_and_status();
+
+        // Row 1: Dataset title + validation badge on left, action buttons on right (never overlaps)
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 28.0),
+            egui::Layout::right_to_left(Align::Center),
+            |ui| {
+            ui.toggle_value(&mut self.show_explorer, "Explorer");
+            ui.toggle_value(&mut self.show_sql_drawer, "SQL Analysis");
+            if self
+                .catalog
+                .as_ref()
+                .is_some_and(|c| !c.is_legacy_or_external)
+                && matches!(self.active_target, Some(ActiveDatasetTarget::Sheet { .. }))
+            {
+                ui.toggle_value(&mut self.show_gl_roles_drawer, "GL Roles (Opt)");
+            }
+
+            if ui
+                .add_enabled(self.db_ready, egui::Button::new("Export Parquet..."))
+                .clicked()
+            {
+                if let (Some(target), Some(path)) = (
+                    self.active_target.clone(),
+                    rfd::FileDialog::new()
+                        .add_filter("Parquet", &["parquet"])
+                        .set_file_name("rustd_export.parquet")
+                        .save_file(),
+                ) {
+                    self.export_status = Some(("Exporting Parquet...".into(), None));
+                    worker.send(WorkerRequest::ExportParquet {
+                        target,
+                        filter: self.filter.clone(),
+                        sort: self.sort.clone(),
+                        path,
+                    });
+                }
+            }
+            if ui
+                .add_enabled(self.db_ready, egui::Button::new("Export XLSX..."))
+                .clicked()
+            {
+                if let (Some(target), Some(path)) = (
+                    self.active_target.clone(),
+                    rfd::FileDialog::new()
+                        .add_filter("Excel Workbook", &["xlsx"])
+                        .set_file_name("rustd_export.xlsx")
+                        .save_file(),
+                ) {
+                    self.export_status = Some(("Exporting XLSX...".into(), None));
+                    worker.send(WorkerRequest::ExportXlsx {
+                        target,
+                        filter: self.filter.clone(),
+                        sort: self.sort.clone(),
+                        path,
+                    });
+                }
+            }
+            if ui
+                .add_enabled(self.db_ready, egui::Button::new("Export CSV..."))
+                .clicked()
+            {
+                if let (Some(target), Some(path)) = (
+                    self.active_target.clone(),
+                    rfd::FileDialog::new()
+                        .add_filter("CSV", &["csv"])
+                        .set_file_name("rustd_export.csv")
+                        .save_file(),
+                ) {
+                    self.export_status = Some(("Exporting CSV...".into(), None));
+                    worker.send(WorkerRequest::ExportCsv {
+                        target,
+                        filter: self.filter.clone(),
+                        sort: self.sort.clone(),
+                        path,
+                    });
+                }
+            }
+
+            let has_sel = self.selection.range().is_some();
+            if ui
+                .add_enabled(has_sel, theme::primary_button("Copy (Ctrl+C)"))
+                .clicked()
+            {
+                self.copy_selection_tsv(ctx);
+            }
+
+            let rem_w = ui.available_width().max(60.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(rem_w, 24.0),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    if let Some(b) = badge {
+                        theme::validation_badge(ui, &b);
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(&title).strong().size(13.0)).truncate(),
+                    )
+                    .on_hover_text(&title);
+                    if self.summary_loading {
+                        ui.spinner();
+                    }
+                },
+            );
+        },
+        );
+
+        ui.add_space(5.0);
+
+        // Row 2: KPI cards + manual SUM / Net (A - B) cards & buttons
+        let mut remove_sum_id: Option<String> = None;
+        let mut remove_net = false;
+        let mut copy_flash_msg: Option<(String, String)> = None;
+
         ui.horizontal_wrapped(|ui| {
             theme::kpi_card(
                 ui,
@@ -841,113 +1119,325 @@ impl GridTabState {
             );
             theme::kpi_card(ui, "Columns", &cols.len().to_string(), TEXT_PRIMARY);
 
-            if let Some(gl) = self.summary.optional_gl_totals {
-                theme::kpi_card(ui, "SUM(Debit)", &format_money(gl.sum_debit), TEXT_PRIMARY);
-                theme::kpi_card(
+            for col_ref in &self.manual_sum_cols {
+                let stat = self
+                    .summary
+                    .column_sums
+                    .iter()
+                    .find(|s| s.col_id == col_ref.internal_id);
+                let (val_str, raw_str, val_tip, warn_tip) = if let Some(st) = stat {
+                    let raw = format_raw_f64(st.sum);
+                    let mut tip = format!(
+                        "Click to copy exact SUM({}): {}\nNumeric cells: {}",
+                        col_ref.short_label(),
+                        raw,
+                        format_count(st.numeric_count),
+                    );
+                    let warn = if st.skipped_non_numeric > 0 {
+                        let w = format!(
+                            "{} non-empty cell(s) in '{}' could not be parsed as numbers and were skipped.",
+                            format_count(st.skipped_non_numeric),
+                            col_ref.short_label()
+                        );
+                        tip.push_str(&format!("\n⚠ {w}"));
+                        Some(w)
+                    } else {
+                        None
+                    };
+                    (format_money(st.sum), raw, tip, warn)
+                } else {
+                    (
+                        "...".to_string(),
+                        String::new(),
+                        "Calculating...".to_string(),
+                        None,
+                    )
+                };
+                let card_act = theme::removable_kpi_card(
                     ui,
-                    "SUM(Credit)",
-                    &format_money(gl.sum_credit),
+                    &format!("SUM({})", col_ref.short_label()),
+                    &val_str,
                     TEXT_PRIMARY,
+                    warn_tip.as_deref(),
+                    &val_tip,
                 );
-                let bal = gl.net.abs() < 0.005;
-                theme::kpi_card(
+                if card_act.value_clicked && !raw_str.is_empty() {
+                    copy_flash_msg = Some((
+                        raw_str.clone(),
+                        format!("Copied SUM({}): {raw_str}", col_ref.short_label()),
+                    ));
+                }
+                if card_act.remove_clicked {
+                    remove_sum_id = Some(col_ref.internal_id.clone());
+                }
+            }
+
+            if let Some((ref col_a, ref col_b)) = self.manual_net_pair {
+                let net_stat = self.summary.net_total.as_ref();
+                let (val_str, raw_str, val_col, val_tip, warn_tip) = if let Some(ns) = net_stat {
+                    let raw = format_raw_f64(ns.net);
+                    let bal = ns.net.abs() < 0.005;
+                    let mut tip = format!(
+                        "Click to copy exact Net: {}\nSUM({}) = {}\nSUM({}) = {}",
+                        raw,
+                        col_a.short_label(),
+                        format_money(ns.sum_a),
+                        col_b.short_label(),
+                        format_money(ns.sum_b),
+                    );
+                    let total_skipped = ns.skipped_a + ns.skipped_b;
+                    let warn = if total_skipped > 0 {
+                        let w = format!(
+                            "Skipped non-numeric cells — {}: {}, {}: {}",
+                            col_a.short_label(),
+                            format_count(ns.skipped_a),
+                            col_b.short_label(),
+                            format_count(ns.skipped_b),
+                        );
+                        tip.push_str(&format!("\n⚠ {w}"));
+                        Some(w)
+                    } else {
+                        None
+                    };
+                    (
+                        format_money(ns.net),
+                        raw,
+                        if bal { SUCCESS } else { WARNING },
+                        tip,
+                        warn,
+                    )
+                } else {
+                    (
+                        "...".to_string(),
+                        String::new(),
+                        TEXT_MUTED,
+                        "Calculating...".to_string(),
+                        None,
+                    )
+                };
+                let card_act = theme::removable_kpi_card(
                     ui,
-                    "Net (Dr-Cr)",
-                    &format_money(gl.net),
-                    if bal { SUCCESS } else { WARNING },
+                    &format!("Net ({} - {})", col_a.short_label(), col_b.short_label()),
+                    &val_str,
+                    val_col,
+                    warn_tip.as_deref(),
+                    &val_tip,
                 );
+                if card_act.value_clicked && !raw_str.is_empty() {
+                    copy_flash_msg = Some((raw_str.clone(), format!("Copied Net: {raw_str}")));
+                }
+                if card_act.remove_clicked {
+                    remove_net = true;
+                }
             }
 
-            if let Some(b) = badge {
-                theme::validation_badge(ui, &b);
+            let sum_btn_label = if self.manual_sum_cols.is_empty() {
+                "+ Sum Column".to_string()
+            } else {
+                format!("+ Sum Column ({})", self.manual_sum_cols.len())
+            };
+            if ui
+                .add_enabled(
+                    self.db_ready && !cols.is_empty(),
+                    egui::Button::new(sum_btn_label).selected(self.show_sum_picker),
+                )
+                .clicked()
+            {
+                self.show_sum_picker = !self.show_sum_picker;
+                if self.show_sum_picker {
+                    self.show_net_picker = false;
+                }
             }
-            ui.label(RichText::new(title).strong().size(13.0));
-            if self.summary_loading {
-                ui.spinner();
+
+            if ui
+                .add_enabled(
+                    self.db_ready && !cols.is_empty(),
+                    egui::Button::new("Net (A - B)").selected(self.show_net_picker),
+                )
+                .clicked()
+            {
+                self.show_net_picker = !self.show_net_picker;
+                if self.show_net_picker {
+                    self.show_sum_picker = false;
+                    if let Some((ref a, ref b)) = self.manual_net_pair {
+                        self.net_draft_a = Some(a.internal_id.clone());
+                        self.net_draft_b = Some(b.internal_id.clone());
+                    } else if self.net_draft_a.is_none() && self.net_draft_b.is_none() {
+                        let mut num_cols = cols.iter().filter(|c| c.inferred_kind.is_numeric());
+                        self.net_draft_a = num_cols.next().map(|c| c.internal_id.clone());
+                        self.net_draft_b = num_cols.next().map(|c| c.internal_id.clone());
+                    }
+                }
             }
-
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.toggle_value(&mut self.show_explorer, "Explorer");
-                ui.toggle_value(&mut self.show_sql_drawer, "SQL Analysis");
-                if self
-                    .catalog
-                    .as_ref()
-                    .is_some_and(|c| !c.is_legacy_or_external)
-                    && matches!(self.active_target, Some(ActiveDatasetTarget::Sheet { .. }))
-                {
-                    ui.toggle_value(&mut self.show_gl_roles_drawer, "GL Roles (Opt)");
-                }
-
-                if ui
-                    .add_enabled(self.db_ready, egui::Button::new("Export Parquet..."))
-                    .clicked()
-                {
-                    if let (Some(target), Some(path)) = (
-                        self.active_target.clone(),
-                        rfd::FileDialog::new()
-                            .add_filter("Parquet", &["parquet"])
-                            .set_file_name("rustd_export.parquet")
-                            .save_file(),
-                    ) {
-                        self.export_status = Some(("Exporting Parquet...".into(), None));
-                        worker.send(WorkerRequest::ExportParquet {
-                            target,
-                            filter: self.filter.clone(),
-                            sort: self.sort.clone(),
-                            path,
-                        });
-                    }
-                }
-                if ui
-                    .add_enabled(self.db_ready, egui::Button::new("Export XLSX..."))
-                    .clicked()
-                {
-                    if let (Some(target), Some(path)) = (
-                        self.active_target.clone(),
-                        rfd::FileDialog::new()
-                            .add_filter("Excel Workbook", &["xlsx"])
-                            .set_file_name("rustd_export.xlsx")
-                            .save_file(),
-                    ) {
-                        self.export_status = Some(("Exporting XLSX...".into(), None));
-                        worker.send(WorkerRequest::ExportXlsx {
-                            target,
-                            filter: self.filter.clone(),
-                            sort: self.sort.clone(),
-                            path,
-                        });
-                    }
-                }
-                if ui
-                    .add_enabled(self.db_ready, egui::Button::new("Export CSV..."))
-                    .clicked()
-                {
-                    if let (Some(target), Some(path)) = (
-                        self.active_target.clone(),
-                        rfd::FileDialog::new()
-                            .add_filter("CSV", &["csv"])
-                            .set_file_name("rustd_export.csv")
-                            .save_file(),
-                    ) {
-                        self.export_status = Some(("Exporting CSV...".into(), None));
-                        worker.send(WorkerRequest::ExportCsv {
-                            target,
-                            filter: self.filter.clone(),
-                            sort: self.sort.clone(),
-                            path,
-                        });
-                    }
-                }
-
-                let has_sel = self.selection.range().is_some();
-                if ui
-                    .add_enabled(has_sel, theme::primary_button("Copy (Ctrl+C)"))
-                    .clicked()
-                {
-                    self.copy_selection_tsv(ctx);
-                }
-            });
         });
+
+        let mut totals_changed = false;
+        if let Some((raw_val, flash_msg)) = copy_flash_msg {
+            ctx.copy_text(raw_val);
+            self.set_copy_flash(flash_msg);
+        }
+        if let Some(cid) = remove_sum_id {
+            self.manual_sum_cols.retain(|c| c.internal_id != cid);
+            totals_changed = true;
+        }
+        if remove_net {
+            self.manual_net_pair = None;
+            totals_changed = true;
+        }
+
+        if self.show_sum_picker && !cols.is_empty() {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(BG_ELEVATED)
+                .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.5)))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Select Column(s) to SUM:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sum_picker_search)
+                                .hint_text("Filter headers...")
+                                .desired_width(150.0),
+                        );
+                        if !self.manual_sum_cols.is_empty() && ui.small_button("Clear All").clicked()
+                        {
+                            self.manual_sum_cols.clear();
+                            totals_changed = true;
+                        }
+                        if ui.small_button("Done").clicked() {
+                            self.show_sum_picker = false;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let q = self.sum_picker_search.trim().to_ascii_lowercase();
+                    ui.horizontal_wrapped(|ui| {
+                        for c in cols {
+                            if !q.is_empty()
+                                && !c.display_header.to_ascii_lowercase().contains(&q)
+                                && !c.excel_letter.to_ascii_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            let mut checked = self
+                                .manual_sum_cols
+                                .iter()
+                                .any(|r| r.internal_id == c.internal_id);
+                            let lbl = if c.is_duplicate_header {
+                                format!("{} ({})", c.display_header, c.excel_letter)
+                            } else {
+                                format!("{} [{}]", c.display_header, c.excel_letter)
+                            };
+                            if ui.checkbox(&mut checked, lbl).changed() {
+                                if checked {
+                                    self.manual_sum_cols.push(ManualColRef::from_col(c));
+                                } else {
+                                    self.manual_sum_cols
+                                        .retain(|r| r.internal_id != c.internal_id);
+                                }
+                                totals_changed = true;
+                            }
+                        }
+                    });
+                });
+        }
+
+        if self.show_net_picker && !cols.is_empty() {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(BG_ELEVATED)
+                .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.5)))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Net (Column A − Column B):");
+
+                        let label_for = |id_opt: &Option<String>| -> String {
+                            id_opt
+                                .as_deref()
+                                .and_then(|id| cols.iter().find(|c| c.internal_id == id))
+                                .map(|c| format!("{} [{}]", c.display_header, c.excel_letter))
+                                .unwrap_or_else(|| "(Select Column)".to_string())
+                        };
+
+                        ui.label(RichText::new("A (+):").color(TEXT_MUTED).size(12.0));
+                        egui::ComboBox::from_id_salt("net_col_a_cb")
+                            .selected_text(label_for(&self.net_draft_a))
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for c in cols {
+                                    let lbl = format!("{} [{}]", c.display_header, c.excel_letter);
+                                    if ui
+                                        .selectable_label(
+                                            self.net_draft_a.as_deref() == Some(&c.internal_id),
+                                            lbl,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.net_draft_a = Some(c.internal_id.clone());
+                                    }
+                                }
+                            });
+
+                        ui.label(RichText::new("− B (−):").color(TEXT_MUTED).size(12.0));
+                        egui::ComboBox::from_id_salt("net_col_b_cb")
+                            .selected_text(label_for(&self.net_draft_b))
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for c in cols {
+                                    let lbl = format!("{} [{}]", c.display_header, c.excel_letter);
+                                    if ui
+                                        .selectable_label(
+                                            self.net_draft_b.as_deref() == Some(&c.internal_id),
+                                            lbl,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.net_draft_b = Some(c.internal_id.clone());
+                                    }
+                                }
+                            });
+
+                        if ui.small_button("Swap").clicked() {
+                            std::mem::swap(&mut self.net_draft_a, &mut self.net_draft_b);
+                        }
+
+                        let can_apply = self.net_draft_a.is_some() && self.net_draft_b.is_some();
+                        if ui
+                            .add_enabled(can_apply, theme::primary_button("Apply Net"))
+                            .clicked()
+                        {
+                            if let (Some(a_id), Some(b_id)) = (&self.net_draft_a, &self.net_draft_b)
+                            {
+                                if let (Some(ca), Some(cb)) = (
+                                    cols.iter().find(|c| &c.internal_id == a_id),
+                                    cols.iter().find(|c| &c.internal_id == b_id),
+                                ) {
+                                    self.manual_net_pair =
+                                        Some((ManualColRef::from_col(ca), ManualColRef::from_col(cb)));
+                                    self.show_net_picker = false;
+                                    totals_changed = true;
+                                }
+                            }
+                        }
+
+                        if self.manual_net_pair.is_some() && ui.small_button("Clear Net").clicked() {
+                            self.manual_net_pair = None;
+                            self.net_draft_a = None;
+                            self.net_draft_b = None;
+                            totals_changed = true;
+                        }
+                        if ui.small_button("Close").clicked() {
+                            self.show_net_picker = false;
+                        }
+                    });
+                });
+        }
+
+        if totals_changed {
+            self.trigger_summary_only(worker);
+        }
 
         if let Some((msg, path_opt)) = &self.export_status {
             ui.add_space(3.0);
@@ -1016,6 +1506,12 @@ impl GridTabState {
                             }
                         }
                     }
+
+                    ui.separator();
+                    ui.checkbox(&mut self.clean_numbers_display, "Clean Numbers")
+                        .on_hover_text(
+                            "Visually hide Excel float noise (e.g. 34.98999999999999 -> 34.99). Raw DuckDB data, Cell Inspector, Ctrl+C, and Exports remain 100% lossless.",
+                        );
 
                     for col in cols {
                         if let Some(cf) = self.filter.columns.get(&col.internal_id) {
@@ -1758,9 +2254,16 @@ impl GridTabState {
                                     } else {
                                         egui::FontId::proportional(12.0)
                                     };
+                                    let display_val = if self.clean_numbers_display
+                                        && ct == CellType::Number
+                                    {
+                                        format_clean_excel_number(val)
+                                    } else {
+                                        Cow::Borrowed(val.as_str())
+                                    };
                                     let galley = ui.fonts(|f| {
                                         f.layout_no_wrap(
-                                            val.replace(['\r', '\n'], " "),
+                                            display_val.replace(['\r', '\n'], " "),
                                             font,
                                             txt_col,
                                         )
@@ -2527,4 +3030,48 @@ fn autoscroll_pace(overshoot: f32) -> (usize, u128) {
     } else {
         (4, 35)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManualColRef {
+    internal_id: String,
+    display_header: String,
+    duplicate_occurrence: usize,
+    excel_letter: String,
+}
+
+impl ManualColRef {
+    fn from_col(c: &DynamicColumn) -> Self {
+        Self {
+            internal_id: c.internal_id.clone(),
+            display_header: c.display_header.clone(),
+            duplicate_occurrence: c.duplicate_occurrence,
+            excel_letter: c.excel_letter.clone(),
+        }
+    }
+
+    fn short_label(&self) -> String {
+        if self.duplicate_occurrence > 0 {
+            format!("{} [{}]", self.display_header, self.excel_letter)
+        } else {
+            self.display_header.clone()
+        }
+    }
+}
+
+fn resolve_col_ref(prev: &ManualColRef, cols: &[DynamicColumn]) -> Option<ManualColRef> {
+    cols.iter()
+        .find(|c| {
+            c.display_header == prev.display_header
+                && c.duplicate_occurrence == prev.duplicate_occurrence
+        })
+        .or_else(|| {
+            cols.iter()
+                .find(|c| c.display_header == prev.display_header)
+        })
+        .or_else(|| {
+            cols.iter()
+                .find(|c| c.internal_id == prev.internal_id && c.display_header == prev.display_header)
+        })
+        .map(ManualColRef::from_col)
 }

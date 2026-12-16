@@ -55,16 +55,30 @@ Designed for external/internal financial statement audits and massive General Le
 
 ## Installing & Building on Windows 11 (MSVC)
 
-### Prerequisites
+### Option 1: Instant Prebuilt Install (~5 seconds, No Rust or Visual Studio needed)
+Download the standalone `rustd.exe` from [GitHub Releases](https://github.com/chhuneang/rustd/releases/latest) (includes DuckDB + Parquet built in), or install in one line from PowerShell:
+```powershell
+irm https://raw.githubusercontent.com/chhuneang/rustd/main/install.ps1 | iex
+```
+
+### Option 2: Fast Build from Source (~1 minute, Uses Prebuilt `duckdb.dll`)
+Prerequisites:
 1. **Git** (`winget install Git.Git`)
 2. **Rust (`rustup`)** (`winget install Rustlang.Rustup`) with `x86_64-pc-windows-msvc`
-3. **Visual Studio 2022 Build Tools** with **"Desktop development with C++"** (required to compile bundled DuckDB C++ engine)
+3. **Visual Studio 2022 Build Tools** with **"Desktop development with C++"** (MSVC linker)
 
-### Build & Run
 ```powershell
 git clone https://github.com/chhuneang/rustd.git
 cd rustd
 cargo build --release
+.\target\release\rustd.exe
+```
+`build.rs` automatically places `duckdb.dll` beside `.\target\release\rustd.exe` on Windows MSVC so no manual DLL copying is required. (Windows MSVC, macOS, and Linux automatically download prebuilt `libduckdb` for ~1 minute builds; Windows GNU `x86_64-pc-windows-gnu` falls back to bundled compilation. If building from source with `x86_64-pc-windows-gnu` and WinLibs GCC 16.1.0, set `CXXFLAGS_x86_64_pc_windows_gnu=-D_GLIBCXX_ATOMIC_WORD_BUILTINS=1` to work around WinLibs GCC 16's `libstdc++` `shared_ptr` atomicity config bug.)
+
+### Option 3: Standalone Single-EXE Build from Source (Compiles DuckDB C++)
+If you want a zero-dependency single `rustd.exe` built locally from C++ source:
+```powershell
+cargo build --release --features bundled
 .\target\release\rustd.exe
 ```
 

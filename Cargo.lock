@@ -2359,13 +2359,11 @@ checksum = "d1c27e11ec482b43f1e55c782835ec441b3f188a065bfa0d8962b1ba678711ed"
 dependencies = [
  "cc",
  "flate2",
- "pkg-config",
  "serde",
  "serde_json",
  "sha2",
  "tar",
  "ureq",
- "vcpkg",
 ]
 
 [[package]]
@@ -3450,6 +3448,7 @@ dependencies = [
  "duckdb",
  "eframe",
  "egui",
+ "libduckdb-sys",
  "quick-xml 0.42.0",
  "rayon",
  "rfd",
@@ -4240,12 +4239,6 @@ dependencies = [
  "serde_core",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "vcpkg"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"

@@ -16,15 +16,35 @@ use crate::audit::{
     SheetReconcileInput, ValidationStatus,
 };
 use crate::header_detect::{
-    compute_header_signature, discover_excel_files, scan_folder_structures, DetectedColumn,
-    HeaderSelection, OptionalRoleSource, SheetImportPlan, DEFAULT_PREVIEW_ROWS,
+    build_sheet_import_plan, compute_header_signature, discover_excel_files,
+    scan_folder_structures, DetectedColumn, HeaderSelection, OptionalRoleSource, SheetImportPlan,
+    DEFAULT_PREVIEW_ROWS,
 };
 use crate::mem_info::current_rss_bytes;
 use crate::schema::{format_count, CanonicalCol, ColumnKind};
 use crate::xlsx_stream::{
-    index_to_excel_col, open_xlsx_context, stream_workbook_worksheet, CellType, DateSystem,
-    MergedRegion, ParsedRow, StyleInfo, XlsxWorkbookContext,
+    index_to_excel_col, open_xlsx_context, scan_workbook_preview, stream_workbook_worksheet,
+    CellType, DateSystem, MergedRegion, ParsedRow, StyleInfo, XlsxWorkbookContext,
 };
+
+static PARQUET_READY: Mutex<bool> = Mutex::new(false);
+
+/// Pre-loads (or installs once) DuckDB's Parquet extension on a single thread so
+/// parallel Rayon workers never race on `duckdb/extensions/...` autoload file moves.
+pub fn ensure_parquet_extension_ready() -> Result<()> {
+    let mut guard = PARQUET_READY.lock().unwrap();
+    if *guard {
+        return Ok(());
+    }
+    let conn = Connection::open_in_memory()
+        .context("opening DuckDB connection to prepare parquet extension")?;
+    if conn.execute_batch("LOAD parquet;").is_err() {
+        conn.execute_batch("INSTALL parquet; LOAD parquet;")
+            .context("installing and loading DuckDB parquet extension")?;
+    }
+    *guard = true;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputFormat {
@@ -628,6 +648,8 @@ fn run_parquet_chunked_ingest(
     prog_tx: &std::sync::mpsc::Sender<ProgressSnapshot>,
     diag_log: &mut Vec<String>,
 ) -> Result<(ImportAuditReport, ())> {
+    ensure_parquet_extension_ready()?;
+
     tracker.set_stage(
         ImportStage::ReadingExcelData,
         "Streaming Excel worksheets into bounded Parquet chunks...",
@@ -704,6 +726,12 @@ fn run_parquet_chunked_ingest(
         "INSERT INTO _rustd_meta VALUES ('format_version', '3'), ('import_status', 'IN_PROGRESS'), ('output_format', ?), ('created_at_unix', ?)",
         params![config.output_format.as_str(), unix_now_secs().to_string()],
     )?;
+    if config.output_format == OutputFormat::ShardedParquet {
+        conn.execute(
+            "INSERT OR REPLACE INTO _rustd_meta VALUES ('sharded_parquet_dir', ?)",
+            params![shard_root.display().to_string()],
+        )?;
+    }
 
     let mut all_sheets_meta: Vec<(SheetChunkResult, String)> = Vec::new();
     for wb in &collected_wbs {
@@ -986,6 +1014,7 @@ fn process_workbook_to_parquet_chunks(
             let rec_in = SheetReconcileInput {
                 sheet_id: *sheet_id,
                 workbook_name: wb_name.clone(),
+                workbook_path: Some(wb_path.to_path_buf()),
                 sheet_name: plan.sheet_name.clone(),
                 sheet_index: plan.sheet_index,
                 raw_table_name: format!("raw_sheet_{sheet_id:06}"),
@@ -1096,6 +1125,7 @@ fn process_workbook_to_parquet_chunks(
                 let rec_in = SheetReconcileInput {
                     sheet_id: *sheet_id,
                     workbook_name: wb_name.clone(),
+                    workbook_path: Some(wb_path.to_path_buf()),
                     sheet_name: plan.sheet_name.clone(),
                     sheet_index: plan.sheet_index,
                     raw_table_name: format!("raw_sheet_{sheet_id:06}"),
@@ -1464,6 +1494,7 @@ fn stream_sheet_into_parquet_chunks(
     let reconcile_input = SheetReconcileInput {
         sheet_id,
         workbook_name: wb_name.to_string(),
+        workbook_path: Some(wb_path.to_path_buf()),
         sheet_name: plan.sheet_name.clone(),
         sheet_index: plan.sheet_index,
         raw_table_name: format!("raw_sheet_{sheet_id:06}"),
@@ -1780,6 +1811,7 @@ fn run_direct_duckdb_ingest(
                 let rec_in = SheetReconcileInput {
                     sheet_id,
                     workbook_name: wb_name.clone(),
+                    workbook_path: Some(wb_path.to_path_buf()),
                     sheet_name: plan.sheet_name.clone(),
                     sheet_index: plan.sheet_index,
                     raw_table_name: raw_name.clone(),
@@ -1953,6 +1985,7 @@ fn run_direct_duckdb_ingest(
                     let rec_in = SheetReconcileInput {
                         sheet_id,
                         workbook_name: wb_name.clone(),
+                        workbook_path: Some(wb_path.to_path_buf()),
                         sheet_name: plan.sheet_name.clone(),
                         sheet_index: plan.sheet_index,
                         raw_table_name: raw_name.clone(),
@@ -2011,6 +2044,7 @@ fn run_direct_duckdb_ingest(
                     let rec_in = SheetReconcileInput {
                         sheet_id,
                         workbook_name: wb_name.clone(),
+                        workbook_path: Some(wb_path.to_path_buf()),
                         sheet_name: plan.sheet_name.clone(),
                         sheet_index: plan.sheet_index,
                         raw_table_name: raw_name.clone(),
@@ -2790,7 +2824,7 @@ fn build_final_audit_report(
     }
 }
 
-fn default_sharded_dir_for(output_db: &Path) -> PathBuf {
+pub fn default_sharded_dir_for(output_db: &Path) -> PathBuf {
     let parent = output_db
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2802,7 +2836,7 @@ fn default_sharded_dir_for(output_db: &Path) -> PathBuf {
     parent.join(format!("{stem}_shards"))
 }
 
-fn derive_log_path(output_path: &Path) -> PathBuf {
+pub fn derive_log_path(output_path: &Path) -> PathBuf {
     let parent = output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2897,4 +2931,856 @@ fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Specification for repairing a single sheet in-place inside an existing database.
+#[derive(Debug, Clone)]
+pub struct SheetRepairSpec {
+    pub sheet_id: i64,
+    pub source_path: PathBuf,
+    pub source_sheet_name: String,
+}
+
+/// Configuration for an in-place failed-sheet repair run.
+#[derive(Debug, Clone)]
+pub struct RepairConfig {
+    pub db_path: PathBuf,
+    pub repairs: Vec<SheetRepairSpec>,
+    pub perf: PerformanceConfig,
+}
+
+struct TempStageGuard(Option<PathBuf>);
+
+impl Drop for TempStageGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Drops and rebuilds `_rustd_schema_groups` and all `v_combined_XXXX` views from `_rustd_sheets` + `_rustd_columns`.
+pub fn rebuild_combined_schema_views_from_catalog(
+    conn: &Connection,
+) -> Result<Vec<AuditSchemaGroupSummary>> {
+    let mut existing_views = Vec::<String>::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT view_name FROM _rustd_schema_groups") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(vn) = r.get::<_, String>(0) {
+                    existing_views.push(vn);
+                }
+            }
+        }
+    }
+    for vn in existing_views {
+        let escaped = vn.replace('"', "\"\"");
+        let _ = conn.execute_batch(&format!("DROP VIEW IF EXISTS \"{escaped}\";"));
+    }
+    conn.execute_batch("DELETE FROM _rustd_schema_groups;")?;
+
+    struct SheetRowInfo {
+        sheet_id: i64,
+        workbook_name: String,
+        sheet_name: String,
+        header_signature: String,
+    }
+
+    let mut valid_sheets = Vec::<SheetRowInfo>::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT sheet_id, workbook_name, sheet_name, header_signature \
+             FROM _rustd_sheets \
+             WHERE import_error IS NULL \
+               AND validation_status != 'FAIL' \
+               AND has_header_row = TRUE \
+               AND column_count > 0 \
+             ORDER BY sheet_id",
+        )?;
+        let mut iter = stmt.query([])?;
+        while let Some(r) = iter.next()? {
+            valid_sheets.push(SheetRowInfo {
+                sheet_id: r.get(0)?,
+                workbook_name: r.get(1)?,
+                sheet_name: r.get(2)?,
+                header_signature: r.get(3)?,
+            });
+        }
+    }
+
+    let mut order = Vec::<String>::new();
+    let mut groups: HashMap<String, Vec<&SheetRowInfo>> = HashMap::new();
+    for sh in &valid_sheets {
+        if !groups.contains_key(&sh.header_signature) {
+            order.push(sh.header_signature.clone());
+        }
+        groups
+            .entry(sh.header_signature.clone())
+            .or_default()
+            .push(sh);
+    }
+
+    let mut summaries = Vec::new();
+    for sig in order {
+        let Some(members) = groups.get(&sig) else {
+            continue;
+        };
+        if members.len() < 2 {
+            continue;
+        }
+
+        let first = members[0];
+        let mut cols = Vec::<(String, String)>::new();
+        {
+            let mut cstmt = conn.prepare(
+                "SELECT internal_id, display_header FROM _rustd_columns WHERE sheet_id = ? ORDER BY col_pos",
+            )?;
+            let mut citer = cstmt.query(params![first.sheet_id])?;
+            while let Some(r) = citer.next()? {
+                cols.push((r.get(0)?, r.get(1)?));
+            }
+        }
+        if cols.is_empty() {
+            continue;
+        }
+
+        let group_id = (summaries.len() as i64) + 1;
+        let view_name = format!("v_combined_{group_id:04}");
+        let col_list = cols
+            .iter()
+            .map(|(id, _)| format!("\"{}\"", id.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let select_parts: Vec<String> = members
+            .iter()
+            .map(|m| {
+                let wb_lit = m.workbook_name.replace('\'', "''");
+                let sh_lit = m.sheet_name.replace('\'', "''");
+                let v_name = format!("v_sheet_{:06}", m.sheet_id);
+                format!(
+                    "SELECT '{wb_lit}' AS _workbook, '{sh_lit}' AS _sheet_name, _row_id, _excel_row, _row_kind, _is_blank_row, _cell_types, {col_list} FROM \"{v_name}\""
+                )
+            })
+            .collect();
+
+        conn.execute_batch(&format!(
+            "CREATE VIEW \"{view_name}\" AS {};",
+            select_parts.join(" UNION ALL ")
+        ))?;
+
+        let preview_cols = cols
+            .iter()
+            .take(3)
+            .map(|(_, hdr)| hdr.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if cols.len() > 3 { ", ..." } else { "" };
+        let group_name = format!(
+            "Schema #{group_id} ({} sheets, {} cols: {preview_cols}{suffix})",
+            members.len(),
+            cols.len()
+        );
+        let sheet_ids: Vec<i64> = members.iter().map(|m| m.sheet_id).collect();
+        let sheet_ids_json = serde_json::to_string(&sheet_ids).unwrap_or("[]".into());
+
+        conn.execute(
+            "INSERT INTO _rustd_schema_groups VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![
+                group_id,
+                group_name,
+                sig,
+                sheet_ids_json,
+                members.len() as i64,
+                cols.len() as i64,
+                view_name,
+            ],
+        )?;
+
+        summaries.push(AuditSchemaGroupSummary {
+            group_id,
+            group_name,
+            view_name,
+            sheet_count: members.len(),
+            column_count: cols.len(),
+        });
+    }
+
+    Ok(summaries)
+}
+
+/// Repairs specific failed/outdated sheets in-place inside an existing `.duckdb` (or Sharded Parquet) dataset
+/// without re-importing untouched workbooks.
+pub fn repair_sheets_in_db<F>(
+    config: RepairConfig,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<ImportAuditReport>
+where
+    F: FnMut(ProgressSnapshot) + Send + 'static,
+{
+    if config.repairs.is_empty() {
+        bail!("No sheets specified for repair");
+    }
+    let start = Instant::now();
+    let tracker = Arc::new(AtomicProgressTracker::new(start));
+    tracker
+        .total_worksheets
+        .store(config.repairs.len(), Ordering::Relaxed);
+
+    let stop_emitter = Arc::new(AtomicBool::new(false));
+    let (prog_tx, prog_rx) = std::sync::mpsc::channel::<ProgressSnapshot>();
+    let relay_handle = std::thread::spawn(move || {
+        while let Ok(snap) = prog_rx.recv() {
+            on_progress(snap);
+        }
+    });
+    let ticker_stop = Arc::clone(&stop_emitter);
+    let ticker_tracker = Arc::clone(&tracker);
+    let ticker_tx = prog_tx.clone();
+    let ticker_handle = std::thread::spawn(move || {
+        while !ticker_stop.load(Ordering::Relaxed) {
+            let _ = ticker_tx.send(ticker_tracker.snapshot());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    let res = execute_repair_pipeline(&config, &cancel, &tracker, &prog_tx);
+
+    stop_emitter.store(true, Ordering::Relaxed);
+    let _ = ticker_handle.join();
+    match &res {
+        Ok(rep) => {
+            tracker.set_stage(
+                ImportStage::Completed,
+                format!(
+                    "Repaired {} sheet(s) -> Overall status: {}",
+                    config.repairs.len(),
+                    rep.overall_status.as_str()
+                ),
+            );
+            let _ = prog_tx.send(tracker.snapshot());
+        }
+        Err(err) => {
+            tracker.set_stage(
+                if cancel.load(Ordering::Relaxed) {
+                    ImportStage::Cancelled
+                } else {
+                    ImportStage::Failed
+                },
+                format!("{err:#}"),
+            );
+            let _ = prog_tx.send(tracker.snapshot());
+        }
+    }
+    drop(prog_tx);
+    let _ = relay_handle.join();
+
+    res
+}
+
+fn execute_repair_pipeline(
+    config: &RepairConfig,
+    cancel: &Arc<AtomicBool>,
+    tracker: &Arc<AtomicProgressTracker>,
+    prog_tx: &std::sync::mpsc::Sender<ProgressSnapshot>,
+) -> Result<ImportAuditReport> {
+    ensure_parquet_extension_ready()?;
+
+    tracker.set_stage(
+        ImportStage::ScanningWorkbooks,
+        format!(
+            "Opening {} to repair {} sheet(s)...",
+            config.db_path.display(),
+            config.repairs.len()
+        ),
+    );
+    let _ = prog_tx.send(tracker.snapshot());
+
+    let conn = Connection::open(&config.db_path)
+        .with_context(|| format!("opening DuckDB {} for repair", config.db_path.display()))?;
+    configure_duckdb_conn(&conn, &config.perf)?;
+
+    let mut meta = HashMap::<String, String>::new();
+    {
+        let mut stmt = conn.prepare("SELECT key, value FROM _rustd_meta")?;
+        let mut iter = stmt.query([])?;
+        while let Some(r) = iter.next()? {
+            if let (Ok(k), Ok(Some(v))) = (r.get::<_, String>(0), r.get::<_, Option<String>>(1)) {
+                meta.insert(k, v);
+            }
+        }
+    }
+
+    let output_format = if meta
+        .get("output_format")
+        .is_some_and(|v| v == "sharded_parquet")
+    {
+        OutputFormat::ShardedParquet
+    } else {
+        OutputFormat::DuckDb
+    };
+
+    let mut _temp_guard = TempStageGuard(None);
+    let shard_root = if output_format == OutputFormat::ShardedParquet {
+        let dir = meta
+            .get("sharded_parquet_dir")
+            .map(PathBuf::from)
+            .or_else(|| infer_sharded_root_from_sheets(&conn))
+            .unwrap_or_else(|| default_sharded_dir_for(&config.db_path));
+        std::fs::create_dir_all(dir.join("sheets"))?;
+        dir
+    } else {
+        let parent = config
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stage = parent.join(format!(
+            ".rustd_repair_stage_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        std::fs::create_dir_all(&stage)?;
+        _temp_guard = TempStageGuard(Some(stage.clone()));
+        stage
+    };
+
+    // Drop existing combined schema views before replacing any raw_sheet_XXXXXX
+    drop_all_combined_views(&conn)?;
+
+    // Group repair specs by source_path preserving order
+    let mut file_order = Vec::<PathBuf>::new();
+    let mut grouped: HashMap<PathBuf, Vec<&SheetRepairSpec>> = HashMap::new();
+    for spec in &config.repairs {
+        if !grouped.contains_key(&spec.source_path) {
+            file_order.push(spec.source_path.clone());
+        }
+        grouped
+            .entry(spec.source_path.clone())
+            .or_default()
+            .push(spec);
+    }
+    tracker
+        .total_workbooks
+        .store(file_order.len(), Ordering::Relaxed);
+
+    let mut repaired_rows_total = 0u64;
+
+    for source_path in file_order {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Repair cancelled by user");
+        }
+        let specs = &grouped[&source_path];
+        let new_wb_name = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown.xlsx")
+            .to_string();
+        let (file_size, modified_secs) = file_fingerprint(&source_path);
+
+        tracker.set_stage(
+            ImportStage::DetectingStructures,
+            format!("Scanning {}...", new_wb_name),
+        );
+        let _ = prog_tx.send(tracker.snapshot());
+
+        let wb_prev = scan_workbook_preview(&source_path, DEFAULT_PREVIEW_ROWS);
+        let is_ooxml = source_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "xlsx" | "xlsm"));
+
+        let mut ooxml_zip = None;
+        let mut ooxml_ctx = None;
+        let mut open_err = wb_prev.error.clone();
+        if open_err.is_none() && is_ooxml {
+            match open_xlsx_context(&source_path) {
+                Ok((z, c)) => {
+                    ooxml_zip = Some(z);
+                    ooxml_ctx = Some(c);
+                }
+                Err(e) => open_err = Some(format!("{e:#}")),
+            }
+        }
+        let styles = ooxml_ctx
+            .as_ref()
+            .map(|c| c.styles.clone())
+            .unwrap_or_default();
+
+        for spec in specs {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Repair cancelled by user");
+            }
+            let sheet_id = spec.sheet_id;
+            tracker.set_current(&new_wb_name, &spec.source_sheet_name);
+            tracker.set_stage(
+                ImportStage::ReadingExcelData,
+                format!("Repairing {} :: {}...", new_wb_name, spec.source_sheet_name),
+            );
+
+            let (workbook_id, existing_has_hdr, existing_hs, existing_he, existing_col_cnt): (
+                i64,
+                bool,
+                Option<u64>,
+                Option<u64>,
+                usize,
+            ) = conn
+                .query_row(
+                    "SELECT workbook_id, has_header_row, header_start_row, header_end_row, column_count \
+                     FROM _rustd_sheets WHERE sheet_id = ?",
+                    params![sheet_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get::<_, Option<i64>>(2)?.map(|v| v.max(1) as u64),
+                            r.get::<_, Option<i64>>(3)?.map(|v| v.max(1) as u64),
+                            r.get::<_, i64>(4)?.max(0) as usize,
+                        ))
+                    },
+                )
+                .with_context(|| format!("sheet_id {sheet_id} not found in _rustd_sheets"))?;
+
+            let saved_roles = load_existing_gl_roles(&conn, sheet_id);
+
+            let sheet_err_or_plan: std::result::Result<SheetImportPlan, String> =
+                if let Some(ref err) = open_err {
+                    Err(err.clone())
+                } else if let Some(sh_prev) = wb_prev
+                    .sheets
+                    .iter()
+                    .find(|s| s.sheet_name == spec.source_sheet_name)
+                    .or_else(|| {
+                        wb_prev
+                            .sheets
+                            .iter()
+                            .find(|s| s.sheet_name.eq_ignore_ascii_case(&spec.source_sheet_name))
+                    })
+                    .cloned()
+                {
+                    let mut plan = build_sheet_import_plan(
+                        &source_path,
+                        &new_wb_name,
+                        wb_prev.date_system,
+                        sh_prev,
+                    );
+                    if let Some(ref e) = plan.error {
+                        Err(e.clone())
+                    } else {
+                        if existing_col_cnt > 0 {
+                            plan.set_header_selection(
+                                existing_has_hdr,
+                                existing_hs,
+                                existing_he,
+                                "Preserved original header selection during repair".to_string(),
+                            );
+                        }
+                        reapply_saved_gl_roles(&mut plan, &saved_roles);
+                        Ok(plan)
+                    }
+                } else {
+                    Err(format!(
+                        "Worksheet '{}' not found inside {}",
+                        spec.source_sheet_name,
+                        source_path.display()
+                    ))
+                };
+
+            let stage_dir = if output_format == OutputFormat::ShardedParquet {
+                let d = shard_root
+                    .join("sheets")
+                    .join(format!("sheet_{sheet_id:06}_repair_tmp"));
+                let _ = std::fs::remove_dir_all(&d);
+                std::fs::create_dir_all(&d)?;
+                d
+            } else {
+                let d = shard_root.join(format!("sheet_{sheet_id:06}"));
+                std::fs::create_dir_all(&d)?;
+                d
+            };
+
+            let stream_outcome = match sheet_err_or_plan {
+                Ok(plan) => stream_sheet_into_parquet_chunks(
+                    sheet_id,
+                    workbook_id,
+                    &source_path,
+                    &new_wb_name,
+                    &plan,
+                    ooxml_zip.as_mut(),
+                    ooxml_ctx.as_ref(),
+                    &styles,
+                    &stage_dir,
+                    &config.perf,
+                    cancel,
+                    tracker,
+                )
+                .map_err(|e| format!("{e:#}")),
+                Err(msg) => Err(msg),
+            };
+
+            match stream_outcome {
+                Ok(mut sh) => {
+                    tracker.set_stage(
+                        ImportStage::FinalizingStorage,
+                        format!("Updating DuckDB catalog for {} :: {}...", new_wb_name, sh.plan.sheet_name),
+                    );
+                    sh.plan.header_signature = compute_header_signature(
+                        sh.plan.header_selection.has_header_row,
+                        &sh.final_columns,
+                    );
+
+                    if output_format == OutputFormat::ShardedParquet {
+                        let final_dir = shard_root
+                            .join("sheets")
+                            .join(format!("sheet_{sheet_id:06}"));
+                        if final_dir.exists() {
+                            let _ = std::fs::remove_dir_all(&final_dir);
+                        }
+                        std::fs::rename(&stage_dir, &final_dir).with_context(|| {
+                            format!(
+                                "moving repaired shard {} -> {}",
+                                stage_dir.display(),
+                                final_dir.display()
+                            )
+                        })?;
+                        sh.part_files = sh
+                            .part_files
+                            .into_iter()
+                            .filter_map(|p| p.file_name().map(|n| final_dir.join(n)))
+                            .collect();
+                        sh.formula_part_files = sh
+                            .formula_part_files
+                            .into_iter()
+                            .filter_map(|p| p.file_name().map(|n| final_dir.join(n)))
+                            .collect();
+
+                        // Write checkpoint so future checkpoint resumes reuse repaired shard
+                        let ckpt = SheetCheckpoint {
+                            workbook_name: new_wb_name.clone(),
+                            sheet_name: sh.plan.sheet_name.clone(),
+                            sheet_index: sh.plan.sheet_index,
+                            file_size,
+                            modified_secs,
+                            header_signature: sh.plan.header_signature.clone(),
+                            has_header_row: sh.plan.header_selection.has_header_row,
+                            header_start_row: sh.plan.header_selection.header_start_row,
+                            header_end_row: sh.plan.header_selection.header_end_row,
+                            data_start_row: sh.plan.header_selection.data_start_row,
+                            part_files: sh
+                                .part_files
+                                .iter()
+                                .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+                                .collect(),
+                            formula_part_files: sh
+                                .formula_part_files
+                                .iter()
+                                .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+                                .collect(),
+                            reconcile_input: sh.reconcile_input.clone(),
+                            final_columns: sh.final_columns.clone(),
+                            merged_cells: sh.merged_cells.clone(),
+                            observed_rows: sh.observed_rows,
+                            data_rows: sh.data_rows,
+                            col_stats: sh.col_stats.clone(),
+                        };
+                        if let Ok(json) = serde_json::to_string(&ckpt) {
+                            let _ = std::fs::write(final_dir.join(".checkpoint.json"), json);
+                        }
+                    }
+
+                    let raw_name = format!("raw_sheet_{sheet_id:06}");
+                    let data_view_name = format!("v_sheet_{sheet_id:06}");
+                    let gl_view_name_old = format!("v_gl_analysis_sheet_{sheet_id:06}");
+
+                    conn.execute_batch(&format!(
+                        "DROP VIEW IF EXISTS \"{gl_view_name_old}\"; \
+                         DROP VIEW IF EXISTS \"{data_view_name}\";"
+                    ))?;
+                    drop_raw_relation_if_exists(&conn, &raw_name)?;
+
+                    let mut parquet_glob: Option<String> = None;
+                    if sh.part_files.is_empty() {
+                        create_empty_raw_sheet_table(&conn, &raw_name, &sh.final_columns)?;
+                    } else {
+                        let file_list_sql = sh
+                            .part_files
+                            .iter()
+                            .map(|p| format!("'{}'", duckdb_path_literal(p)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if output_format == OutputFormat::ShardedParquet {
+                            parquet_glob = Some(format!("[{file_list_sql}]"));
+                            conn.execute_batch(&format!(
+                                "CREATE VIEW \"{raw_name}\" AS SELECT * FROM read_parquet([{file_list_sql}], union_by_name=true);"
+                            ))
+                            .with_context(|| format!("mounting repaired Parquet view {raw_name}"))?;
+                        } else {
+                            conn.execute_batch(&format!(
+                                "CREATE TABLE \"{raw_name}\" AS SELECT * FROM read_parquet([{file_list_sql}], union_by_name=true) ORDER BY _row_id;"
+                            ))
+                            .with_context(|| format!("loading repaired Parquet into {raw_name}"))?;
+                        }
+                    }
+                    conn.execute_batch(&format!(
+                        "CREATE VIEW \"{data_view_name}\" AS SELECT * FROM \"{raw_name}\" WHERE _row_kind = 'data';"
+                    ))?;
+
+                    // Delete old catalog rows for this sheet_id
+                    conn.execute("DELETE FROM _rustd_columns WHERE sheet_id = ?", params![sheet_id])?;
+                    conn.execute("DELETE FROM _rustd_formulas WHERE sheet_id = ?", params![sheet_id])?;
+                    conn.execute("DELETE FROM _rustd_merged_cells WHERE sheet_id = ?", params![sheet_id])?;
+                    conn.execute("DELETE FROM _rustd_sheets WHERE sheet_id = ?", params![sheet_id])?;
+                    conn.execute("DELETE FROM _rustd_audit_sheets WHERE sheet_id = ?", params![sheet_id])?;
+
+                    if !sh.formula_part_files.is_empty() {
+                        let f_list_sql = sh
+                            .formula_part_files
+                            .iter()
+                            .map(|p| format!("'{}'", duckdb_path_literal(p)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        conn.execute_batch(&format!(
+                            "INSERT INTO _rustd_formulas SELECT * FROM read_parquet([{f_list_sql}]);"
+                        ))
+                        .context("loading repaired formulas")?;
+                    }
+
+                    if !sh.merged_cells.is_empty() {
+                        let mut mapp = conn.appender("_rustd_merged_cells")?;
+                        for m in &sh.merged_cells {
+                            mapp.append_row(params![
+                                sheet_id,
+                                m.start_row as i64,
+                                m.start_col as i64,
+                                m.end_row as i64,
+                                m.end_col as i64,
+                                m.ref_str,
+                            ])?;
+                        }
+                        mapp.flush()?;
+                    }
+
+                    let gl_view_name = create_optional_gl_view_if_mapped(
+                        &conn,
+                        sheet_id,
+                        &data_view_name,
+                        &sh.final_columns,
+                    )?;
+                    insert_sheet_and_column_metadata(
+                        &conn,
+                        &sh,
+                        &raw_name,
+                        &data_view_name,
+                        gl_view_name.as_deref(),
+                        parquet_glob.as_deref(),
+                    )?;
+
+                    // Update workbook path/fingerprint metadata if no other FAIL sheets on this workbook still point to old path
+                    let other_fails: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM _rustd_sheets WHERE workbook_id = ? AND sheet_id != ? AND validation_status = 'FAIL'",
+                            params![workbook_id, sheet_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if other_fails == 0 {
+                        conn.execute(
+                            "UPDATE _rustd_workbooks SET filename = ?, file_path = ?, file_size = ?, modified_secs = ? WHERE workbook_id = ?",
+                            params![
+                                new_wb_name,
+                                source_path.display().to_string(),
+                                file_size as i64,
+                                modified_secs as i64,
+                                workbook_id,
+                            ],
+                        )?;
+                    }
+
+                    tracker.set_stage(
+                        ImportStage::ValidatingData,
+                        format!("Reconciling {} :: {}...", new_wb_name, sh.plan.sheet_name),
+                    );
+                    let rec = reconcile_sheet(&conn, &sh.reconcile_input)?;
+                    persist_audit_record(&conn, &rec)?;
+                    conn.execute(
+                        "UPDATE _rustd_sheets SET validation_status = ? WHERE sheet_id = ?",
+                        params![rec.validation_status.as_str(), sheet_id],
+                    )?;
+                    repaired_rows_total += rec.imported_row_count;
+                }
+                Err(err_msg) => {
+                    if output_format == OutputFormat::ShardedParquet {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                    }
+                    let mismatch_json =
+                        serde_json::to_string(&vec![format!("Import failed: {err_msg}")])
+                            .unwrap_or_else(|_| "[]".to_string());
+                    conn.execute(
+                        "UPDATE _rustd_sheets SET import_error = ?, validation_status = 'FAIL' WHERE sheet_id = ?",
+                        params![err_msg, sheet_id],
+                    )?;
+                    conn.execute(
+                        "UPDATE _rustd_audit_sheets SET import_error = ?, mismatches_json = ?, validation_status = 'FAIL' WHERE sheet_id = ?",
+                        params![err_msg, mismatch_json, sheet_id],
+                    )?;
+                }
+            }
+            tracker.completed_worksheets.fetch_add(1, Ordering::Relaxed);
+        }
+        tracker.completed_workbooks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let _ = rebuild_combined_schema_views_from_catalog(&conn)?;
+
+    let fail_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM _rustd_audit_sheets WHERE validation_status = 'FAIL'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let warn_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM _rustd_audit_sheets WHERE validation_status = 'WARNING'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let meta_status = if fail_cnt > 0 {
+        "COMPLETE_WITH_ERRORS"
+    } else if warn_cnt > 0 {
+        "COMPLETE_WITH_WARNINGS"
+    } else {
+        "COMPLETE"
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO _rustd_meta VALUES ('import_status', ?)",
+        params![meta_status],
+    )?;
+    conn.execute_batch("CHECKPOINT;")?;
+
+    let mut report = crate::db::load_saved_audit_report(&conn, &config.db_path)?
+        .ok_or_else(|| anyhow::anyhow!("Audit report missing after repair"))?;
+    let elapsed = tracker.start.elapsed().as_secs_f64().max(0.001);
+    report.elapsed_secs = elapsed;
+    report.rows_per_sec = (repaired_rows_total as f64) / elapsed;
+    Ok(report)
+}
+
+fn drop_all_combined_views(conn: &Connection) -> Result<()> {
+    let mut views = Vec::<String>::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT view_name FROM _rustd_schema_groups") {
+        if let Ok(mut iter) = stmt.query([]) {
+            while let Ok(Some(r)) = iter.next() {
+                if let Ok(vn) = r.get::<_, String>(0) {
+                    views.push(vn);
+                }
+            }
+        }
+    }
+    for vn in views {
+        let escaped = vn.replace('"', "\"\"");
+        let _ = conn.execute_batch(&format!("DROP VIEW IF EXISTS \"{escaped}\";"));
+    }
+    Ok(())
+}
+
+fn drop_raw_relation_if_exists(conn: &Connection, raw_name: &str) -> Result<()> {
+    let tbl_type: Option<String> = conn
+        .query_row(
+            "SELECT table_type FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ? LIMIT 1",
+            params![raw_name],
+            |r| r.get(0),
+        )
+        .ok();
+    let escaped = raw_name.replace('"', "\"\"");
+    match tbl_type.as_deref() {
+        Some("VIEW") => conn.execute_batch(&format!("DROP VIEW IF EXISTS \"{escaped}\";"))?,
+        Some(_) => conn.execute_batch(&format!("DROP TABLE IF EXISTS \"{escaped}\";"))?,
+        None => {}
+    }
+    Ok(())
+}
+
+fn infer_sharded_root_from_sheets(conn: &Connection) -> Option<PathBuf> {
+    let glob: Option<String> = conn
+        .query_row(
+            "SELECT parquet_glob FROM _rustd_sheets WHERE parquet_glob IS NOT NULL LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let g = glob?;
+    let first_quote = g.find('\'')?;
+    let rest = &g[first_quote + 1..];
+    let second_quote = rest.find('\'')?;
+    let part_path = PathBuf::from(&rest[..second_quote]);
+    // part_path is <shard_root>/sheets/sheet_XXXXXX/part_0000.parquet
+    part_path.parent()?.parent()?.parent().map(Path::to_path_buf)
+}
+
+fn load_existing_gl_roles(
+    conn: &Connection,
+    sheet_id: i64,
+) -> Vec<(usize, String, Option<CanonicalCol>)> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT col_pos, display_header, optional_gl_role FROM _rustd_columns WHERE sheet_id = ? ORDER BY col_pos",
+    ) {
+        if let Ok(mut iter) = stmt.query(params![sheet_id]) {
+            while let Ok(Some(r)) = iter.next() {
+                if let (Ok(cp), Ok(hdr), Ok(role_str)) = (
+                    r.get::<_, i64>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, Option<String>>(2),
+                ) {
+                    let role = role_str.as_deref().and_then(CanonicalCol::from_sql_name);
+                    if role.is_some() {
+                        out.push((cp.max(0) as usize, hdr, role));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn reapply_saved_gl_roles(
+    plan: &mut SheetImportPlan,
+    saved: &[(usize, String, Option<CanonicalCol>)],
+) {
+    if saved.is_empty() {
+        return;
+    }
+    let mut used = std::collections::HashSet::new();
+    for (cp, hdr, role_opt) in saved {
+        let Some(role) = *role_opt else { continue };
+        if let Some(col) = plan
+            .columns
+            .iter_mut()
+            .find(|c| c.col_pos == *cp && c.display_header == *hdr)
+        {
+            if used.insert(role) {
+                col.optional_gl_role = Some(role);
+                col.optional_role_source = OptionalRoleSource::Manual;
+            }
+        }
+    }
+    for (_, hdr, role_opt) in saved {
+        let Some(role) = *role_opt else { continue };
+        if used.contains(&role) {
+            continue;
+        }
+        if let Some(col) = plan
+            .columns
+            .iter_mut()
+            .find(|c| c.display_header == *hdr && c.optional_gl_role.is_none())
+        {
+            if used.insert(role) {
+                col.optional_gl_role = Some(role);
+                col.optional_role_source = OptionalRoleSource::Manual;
+            }
+        }
+    }
 }

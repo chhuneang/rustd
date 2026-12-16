@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::db::{
-    open_dataset_connection, query_dataset_slice, query_dataset_summary, GridFilter, SortSpec,
+    open_dataset_connection, query_dataset_slice, query_dataset_summary, GridFilter,
+    ManualTotalsRequest, SortSpec,
 };
 use crate::ingest::{
     format_file_size, run_lossless_ingest, IngestConfig, OutputFormat, ParquetCompression,
@@ -318,7 +319,13 @@ fn benchmark_queries(db_path: &Path) -> Result<(f64, f64, f64)> {
         return Ok((0.0, 0.0, 0.0));
     };
 
-    let sum_res = query_dataset_summary(&conn, &cat, &target, &GridFilter::default())?;
+    let sum_res = query_dataset_summary(
+        &conn,
+        &cat,
+        &target,
+        &GridFilter::default(),
+        &ManualTotalsRequest::default(),
+    )?;
     let slice_res = query_dataset_slice(
         &conn,
         &cat,

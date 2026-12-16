@@ -4,11 +4,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
+use crate::audit::ImportAuditReport;
 use crate::db::{
-    export_dataset_csv, export_dataset_parquet, export_dataset_xlsx, open_dataset_connection,
-    query_cell_inspector, query_dataset_slice, query_dataset_summary, query_distinct_values,
-    query_range_stats, run_readonly_sql_analysis, update_optional_gl_roles, DistinctValueItem,
-    GridFilter, SortSpec, SqlAnalysisResult, SummaryStats,
+    export_dataset_csv, export_dataset_parquet, export_dataset_xlsx, load_saved_audit_report,
+    open_dataset_connection, query_cell_inspector, query_dataset_slice, query_dataset_summary,
+    query_distinct_values, query_range_stats, run_readonly_sql_analysis, update_optional_gl_roles,
+    DistinctValueItem, GridFilter, ManualTotalsRequest, SortSpec, SqlAnalysisResult, SummaryStats,
 };
 use crate::grid_selection::{CellRange, SelectionStats};
 use crate::ingest::format_file_size;
@@ -21,10 +22,12 @@ use crate::schema::{
 pub enum WorkerRequest {
     OpenDb(PathBuf),
     CloseDb,
+    CloseDbAndAck(Sender<()>),
     QuerySummary {
         query_id: u64,
         target: ActiveDatasetTarget,
         filter: GridFilter,
+        manual_totals: ManualTotalsRequest,
     },
     QuerySlice {
         query_id: u64,
@@ -92,6 +95,7 @@ pub enum WorkerResponse {
     DbOpened {
         path: PathBuf,
         result: Result<DatasetCatalog, String>,
+        saved_report: Option<Box<ImportAuditReport>>,
     },
     SummaryReady {
         query_id: u64,
@@ -215,8 +219,10 @@ fn worker_loop(
 
         let mut shutdown = false;
         let mut close_db = false;
+        let mut close_acks: Vec<Sender<()>> = Vec::new();
         let mut open_db: Option<PathBuf> = None;
-        let mut latest_summary: Option<(u64, ActiveDatasetTarget, GridFilter)> = None;
+        let mut latest_summary: Option<(u64, ActiveDatasetTarget, GridFilter, ManualTotalsRequest)> =
+            None;
         let mut latest_slice: Option<LatestSliceReq> = None;
         let mut latest_distinct: Option<(u64, ActiveDatasetTarget, String, GridFilter, String)> =
             None;
@@ -239,6 +245,17 @@ fn worker_loop(
                     latest_inspector = None;
                     latest_sql = None;
                 }
+                WorkerRequest::CloseDbAndAck(ack) => {
+                    close_db = true;
+                    close_acks.push(ack);
+                    open_db = None;
+                    latest_summary = None;
+                    latest_slice = None;
+                    latest_distinct = None;
+                    latest_range_stats = None;
+                    latest_inspector = None;
+                    latest_sql = None;
+                }
                 WorkerRequest::OpenDb(p) => {
                     close_db = false;
                     open_db = Some(p);
@@ -247,8 +264,9 @@ fn worker_loop(
                     query_id,
                     target,
                     filter,
+                    manual_totals,
                 } => {
-                    latest_summary = Some((query_id, target, filter));
+                    latest_summary = Some((query_id, target, filter, manual_totals));
                 }
                 WorkerRequest::QuerySlice {
                     query_id,
@@ -313,29 +331,48 @@ fn worker_loop(
         }
 
         if shutdown {
+            drop(conn);
+            for ack in close_acks {
+                let _ = ack.send(());
+            }
             break;
         }
 
-        if close_db {
+        if close_db || !close_acks.is_empty() {
             conn = None;
             catalog = None;
             opened_path = None;
+            for ack in close_acks {
+                let _ = ack.send(());
+            }
         }
 
         if let Some(path) = open_db {
             conn = None;
             catalog = None;
             opened_path = None;
-            let result = match open_dataset_connection(&path) {
+            let (result, saved_report) = match open_dataset_connection(&path) {
                 Ok((c, cat)) => {
+                    let rep = if cat.is_legacy_or_external {
+                        None
+                    } else {
+                        load_saved_audit_report(&c, &path)
+                            .ok()
+                            .flatten()
+                            .map(Box::new)
+                    };
                     conn = Some(c);
                     catalog = Some(cat.clone());
                     opened_path = Some(path.clone());
-                    Ok(cat)
+                    (Ok(cat), rep)
                 }
-                Err(e) => Err(format!("{e:#}")),
+                Err(e) => (Err(format!("{e:#}")), None),
             };
-            let _ = resp_tx.send(WorkerResponse::DbOpened { path, result });
+            let _ = resp_tx.send(WorkerResponse::DbOpened {
+                path,
+                result,
+                saved_report,
+            });
             ctx.request_repaint();
         }
 
@@ -368,12 +405,14 @@ fn worker_loop(
             ctx.request_repaint();
         }
 
-        if let Some((query_id, target, filter)) = latest_summary {
+        if let Some((query_id, target, filter, manual_totals)) = latest_summary {
             let (elapsed_ms, result) = match (conn.as_ref(), catalog.as_ref()) {
-                (Some(c), Some(cat)) => match query_dataset_summary(c, cat, &target, &filter) {
-                    Ok(res) => (res.elapsed_ms, Ok(res.stats)),
-                    Err(e) => (0.0, Err(format!("{e:#}"))),
-                },
+                (Some(c), Some(cat)) => {
+                    match query_dataset_summary(c, cat, &target, &filter, &manual_totals) {
+                        Ok(res) => (res.elapsed_ms, Ok(res.stats)),
+                        Err(e) => (0.0, Err(format!("{e:#}"))),
+                    }
+                }
                 _ => (0.0, Err("No DuckDB/Parquet dataset open".to_string())),
             };
             let _ = resp_tx.send(WorkerResponse::SummaryReady {

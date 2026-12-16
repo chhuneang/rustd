@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::xlsx_stream::CellType;
@@ -325,6 +326,55 @@ pub fn format_raw_f64(val: f64) -> String {
     clean.to_string()
 }
 
+/// Visually hides IEEE-754 binary float noise (e.g. `34.98999999999999` -> `34.99`)
+/// for optional display formatting ONLY — never alters stored values, exports, or clipboard copy.
+pub fn format_clean_excel_number(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed(raw);
+    }
+    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    if unsigned.len() >= 2 && unsigned.starts_with('0') && !unsigned.starts_with("0.") {
+        return Cow::Borrowed(raw);
+    }
+    let has_sci = trimmed.contains(['e', 'E']);
+    if !has_sci {
+        let Some((_, frac)) = trimmed.split_once('.') else {
+            return Cow::Borrowed(raw);
+        };
+        if frac.len() < 8 {
+            return Cow::Borrowed(raw);
+        }
+    }
+    let Ok(val) = trimmed.parse::<f64>() else {
+        return Cow::Borrowed(raw);
+    };
+    if !val.is_finite() || val == 0.0 || val.abs() >= 1e15 {
+        return Cow::Borrowed(raw);
+    }
+    let tol = val.abs().max(1.0) * 1e-11;
+    for d in 0..=10 {
+        let factor = 10_f64.powi(d);
+        let rounded = (val * factor).round() / factor;
+        if (val - rounded).abs() <= tol {
+            let mut s = format!("{:.*}", d as usize, rounded);
+            if s.contains('.') {
+                while s.ends_with('0') {
+                    s.pop();
+                }
+                if s.ends_with('.') {
+                    s.pop();
+                }
+            }
+            if s == "-0" {
+                s = "0".to_string();
+            }
+            return Cow::Owned(s);
+        }
+    }
+    Cow::Borrowed(raw)
+}
+
 /// Formats numbers with comma thousands separators and 2 decimal places for UI totals.
 pub fn format_money(val: f64) -> String {
     let neg = val < 0.0;
@@ -477,5 +527,17 @@ mod tests {
         assert_eq!(format_money(-42.5), "-42.50");
         assert_eq!(format_count(5000000), "5,000,000");
         assert_eq!(format_raw_f64(0.1 + 0.2), "0.3");
+    }
+
+    #[test]
+    fn cleans_ieee754_float_noise_only_for_display() {
+        assert_eq!(format_clean_excel_number("34.98999999999999"), "34.99");
+        assert_eq!(format_clean_excel_number("32.15999999999999"), "32.16");
+        assert_eq!(format_clean_excel_number("100.00000000000001"), "100");
+        assert_eq!(format_clean_excel_number("0.30000000000000004"), "0.3");
+        assert_eq!(format_clean_excel_number("9.73"), "9.73");
+        assert_eq!(format_clean_excel_number("1.2345678901"), "1.2345678901");
+        assert_eq!(format_clean_excel_number("00102030"), "00102030");
+        assert_eq!(format_clean_excel_number("-0.00"), "-0.00");
     }
 }

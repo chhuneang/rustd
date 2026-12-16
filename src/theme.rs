@@ -135,6 +135,67 @@ pub fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color3
         });
 }
 
+/// Actions emitted by a removable, click-to-copy manual total KPI card.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KpiCardAction {
+    pub value_clicked: bool,
+    pub remove_clicked: bool,
+}
+
+/// Removable, click-to-copy KPI card for manual column SUM and Net (A - B) cards.
+pub fn removable_kpi_card(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    value_color: Color32,
+    warning_tooltip: Option<&str>,
+    value_tooltip: &str,
+) -> KpiCardAction {
+    let mut act = KpiCardAction::default();
+    egui::Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(RichText::new(label).color(TEXT_MUTED).size(11.0));
+                    if let Some(wt) = warning_tooltip {
+                        ui.label(RichText::new("⚠").color(WARNING).size(11.0))
+                            .on_hover_text(wt);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("×").color(TEXT_MUTED).size(11.5))
+                                .frame(false),
+                        )
+                        .on_hover_text("Remove total")
+                        .clicked()
+                    {
+                        act.remove_clicked = true;
+                    }
+                });
+                ui.add_space(1.0);
+                let val_resp = ui.add(
+                    egui::Button::new(
+                        RichText::new(value)
+                            .color(value_color)
+                            .monospace()
+                            .size(14.5)
+                            .strong(),
+                    )
+                    .frame(false),
+                );
+                if val_resp.on_hover_text(value_tooltip).clicked() {
+                    act.value_clicked = true;
+                }
+            });
+        });
+    act
+}
+
 /// Draws a crisp vector sort triangle (`▲` or `▼`) instead of a font glyph.
 pub fn draw_sort_triangle(painter: &egui::Painter, center: Pos2, ascending: bool, color: Color32) {
     let hw = 3.5_f32;

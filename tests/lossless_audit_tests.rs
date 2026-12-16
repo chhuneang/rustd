@@ -12,16 +12,16 @@ use zip::ZipWriter;
 
 use rustd::audit::{reconcile_sheet, CellSampleCheck, SheetReconcileInput, ValidationStatus};
 use rustd::db::{
-    export_dataset_csv, export_dataset_parquet, export_dataset_xlsx, open_dataset_connection,
-    query_cell_inspector, query_dataset_slice, query_dataset_summary, query_distinct_values,
-    query_range_stats, run_readonly_sql_analysis, update_optional_gl_roles, ColumnFilter,
-    GridFilter, SortSpec,
+    export_dataset_csv, export_dataset_parquet, export_dataset_xlsx, load_saved_audit_report,
+    open_dataset_connection, query_cell_inspector, query_dataset_slice, query_dataset_summary,
+    query_distinct_values, query_range_stats, run_readonly_sql_analysis,
+    update_optional_gl_roles, ColumnFilter, GridFilter, ManualTotalsRequest, SortSpec,
 };
 use rustd::grid_selection::{build_selection_tsv, compute_selection_stats, CellRange};
 use rustd::header_detect::{scan_folder_structures, HeaderConfidence, DEFAULT_PREVIEW_ROWS};
 use rustd::ingest::{
-    run_lossless_ingest, ImportStage, IngestConfig, OutputFormat, ParquetCompression,
-    PerformanceConfig,
+    repair_sheets_in_db, run_lossless_ingest, ImportStage, IngestConfig, OutputFormat,
+    ParquetCompression, PerformanceConfig, RepairConfig, SheetRepairSpec,
 };
 use rustd::schema::{ActiveDatasetTarget, CanonicalCol, ColumnKind};
 
@@ -281,7 +281,8 @@ fn test_01_custom_headers_no_predefined_gl_and_optional_roles_sql() {
         &[("col_0005".to_string(), Some(CanonicalCol::Debit))],
     )
     .unwrap();
-    let (_, cat_after) = open_dataset_connection(&out_db).unwrap();
+    drop(conn);
+    let (conn, cat_after) = open_dataset_connection(&out_db).unwrap();
     cat = cat_after;
     assert!(cat.sheets[0].gl_view_name.is_some());
 
@@ -691,6 +692,7 @@ fn test_06_empty_worksheet() {
             raw_mode: true,
         },
         &GridFilter::default(),
+        &ManualTotalsRequest::default(),
     )
     .unwrap();
     assert_eq!(summary.stats.row_count, 0);
@@ -1639,7 +1641,14 @@ fn test_18_large_100k_rows_2d_virtualization_filters_and_exports() {
         group_id: cat.schema_groups[0].group_id,
     };
 
-    let sum = query_dataset_summary(&conn, &cat, &combined_target, &GridFilter::default()).unwrap();
+    let sum = query_dataset_summary(
+        &conn,
+        &cat,
+        &combined_target,
+        &GridFilter::default(),
+        &ManualTotalsRequest::default(),
+    )
+    .unwrap();
     assert_eq!(sum.stats.row_count, 100_000);
 
     // 2D window: fetch ONLY columns 2..6 (width 4) and rows 50_000..50_100
@@ -1771,6 +1780,7 @@ fn test_19_duplicate_gl_transactions_not_deduplicated() {
             raw_mode: false,
         },
         &GridFilter::default(),
+        &ManualTotalsRequest::default(),
     )
     .unwrap();
     assert_eq!(sum.stats.row_count, 5);
@@ -1885,6 +1895,7 @@ fn test_20_reconciliation_pass_fail_and_exhaustive_cell_recovery() {
         let rec_in = SheetReconcileInput {
             sheet_id: 1,
             workbook_name: "verify_all.xlsx".into(),
+            workbook_path: None,
             sheet_name: "AuditCheck".into(),
             sheet_index: 0,
             raw_table_name: "raw_sheet_000001".into(),
@@ -1917,4 +1928,256 @@ fn test_20_reconciliation_pass_fail_and_exhaustive_cell_recovery() {
         assert_eq!(fail_rec.validation_status, ValidationStatus::Fail);
         assert!(!fail_rec.mismatches.is_empty());
     }
+}
+
+#[test]
+fn test_21_manual_column_sums_and_net_with_filters_and_skipped_text() {
+    let tmp = TempTestDir::new("t21_manual_totals");
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    // Workbook 1 and 2 have identical headers including misspelled "CRDIT" and "DEBIT"
+    for (fname, rows) in [
+        (
+            "gl_a.xlsx",
+            vec![
+                ("USD", "100.50", "40.25"),
+                ("KHR", "N/A", "10.00"),
+                ("USD", "50.00", "20.25"),
+            ],
+        ),
+        (
+            "gl_b.xlsx",
+            vec![("USD", "25.00", "15.00"), ("KHR", "10.00", "5.00")],
+        ),
+    ] {
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("GL").unwrap();
+        ws.write_string(0, 0, "CCY").unwrap();
+        ws.write_string(0, 1, "DEBIT").unwrap();
+        ws.write_string(0, 2, "CRDIT").unwrap();
+        for (idx, (ccy, dr, cr)) in rows.iter().enumerate() {
+            let r = (idx + 1) as u32;
+            ws.write_string(r, 0, *ccy).unwrap();
+            if let Ok(n) = dr.parse::<f64>() {
+                ws.write_number(r, 1, n).unwrap();
+            } else {
+                ws.write_string(r, 1, *dr).unwrap();
+            }
+            ws.write_number(r, 2, cr.parse::<f64>().unwrap()).unwrap();
+        }
+        wb.save(in_dir.join(fname)).unwrap();
+    }
+
+    let out_db = tmp.join("manual_totals.duckdb");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let report = run_lossless_ingest(
+        default_test_ingest_config(in_dir, out_db.clone()),
+        cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.overall_status, ValidationStatus::Pass);
+
+    let (conn, cat) = open_dataset_connection(&out_db).unwrap();
+    let sheet_target = ActiveDatasetTarget::Sheet {
+        sheet_id: 1,
+        raw_mode: false,
+    };
+
+    let req = ManualTotalsRequest {
+        sum_cols: vec!["col_0002".to_string(), "col_0003".to_string()],
+        net_pair: Some(("col_0002".to_string(), "col_0003".to_string())),
+    };
+    let res = query_dataset_summary(&conn, &cat, &sheet_target, &GridFilter::default(), &req)
+        .unwrap();
+    assert_eq!(res.stats.row_count, 3);
+    assert_eq!(res.stats.column_sums.len(), 2);
+    // DEBIT has 100.50 + 50.00 = 150.50, and 1 non-numeric "N/A"
+    assert!((res.stats.column_sums[0].sum - 150.50).abs() < 1e-9);
+    assert_eq!(res.stats.column_sums[0].numeric_count, 2);
+    assert_eq!(res.stats.column_sums[0].non_empty_count, 3);
+    assert_eq!(res.stats.column_sums[0].skipped_non_numeric, 1);
+    // CRDIT has 40.25 + 10.00 + 20.25 = 70.50, 0 skipped
+    assert!((res.stats.column_sums[1].sum - 70.50).abs() < 1e-9);
+    assert_eq!(res.stats.column_sums[1].skipped_non_numeric, 0);
+
+    let net = res.stats.net_total.as_ref().expect("net_total present");
+    assert!((net.net - 80.0).abs() < 1e-9);
+    assert_eq!(net.skipped_a, 1);
+    assert_eq!(net.skipped_b, 0);
+
+    // Filtered summary across CombinedGroup (CCY == "USD")
+    assert_eq!(cat.schema_groups.len(), 1);
+    let comb_target = ActiveDatasetTarget::CombinedGroup {
+        group_id: cat.schema_groups[0].group_id,
+    };
+    let mut filter = GridFilter::default();
+    filter.columns.insert(
+        "col_0001".to_string(),
+        ColumnFilter {
+            selected_values: Some(vec!["USD".to_string()]),
+            ..Default::default()
+        },
+    );
+    let comb_res = query_dataset_summary(&conn, &cat, &comb_target, &filter, &req).unwrap();
+    assert_eq!(comb_res.stats.row_count, 3);
+    // USD DEBIT = 100.50 + 50.00 + 25.00 = 175.50; CRDIT = 40.25 + 20.25 + 15.00 = 75.50
+    assert!((comb_res.stats.column_sums[0].sum - 175.50).abs() < 1e-9);
+    assert_eq!(comb_res.stats.column_sums[0].skipped_non_numeric, 0);
+    assert!((comb_res.stats.net_total.unwrap().net - 100.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_22_in_place_repair_retry_and_replace_duckdb_and_sharded() {
+    for output_format in [OutputFormat::DuckDb, OutputFormat::ShardedParquet] {
+        let tmp = TempTestDir::new(if output_format == OutputFormat::DuckDb {
+            "t22_repair_duckdb"
+        } else {
+            "t22_repair_sharded"
+        });
+        let in_dir = tmp.join("in");
+        let fixed_dir = tmp.join("fixed");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        std::fs::create_dir_all(&fixed_dir).unwrap();
+
+        // Workbook 1: valid
+        let wb1_path = in_dir.join("01_good.xlsx");
+        {
+            let mut wb = Workbook::new();
+            let ws = wb.add_worksheet();
+            ws.set_name("Export Worksheet").unwrap();
+            ws.write_string(0, 0, "ACCT").unwrap();
+            ws.write_string(0, 1, "AMT").unwrap();
+            ws.write_string(1, 0, "00100").unwrap();
+            ws.write_number(1, 1, 250.5).unwrap();
+            wb.save(&wb1_path).unwrap();
+        }
+
+        // Workbook 2: corrupted zip bytes (will FAIL during initial ingest)
+        let wb2_path = in_dir.join("02_broken.xlsx");
+        std::fs::write(&wb2_path, b"not a valid xlsx zip file").unwrap();
+
+        let out_db = tmp.join("audit.duckdb");
+        let mut cfg = default_test_ingest_config(in_dir, out_db.clone());
+        cfg.output_format = output_format;
+        if output_format == OutputFormat::ShardedParquet {
+            cfg.sharded_parquet_dir = Some(tmp.join("shards"));
+            cfg.resume_from_checkpoints = true;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let initial_report = run_lossless_ingest(cfg, Arc::clone(&cancel), |_| {}).unwrap();
+        assert_eq!(initial_report.overall_status, ValidationStatus::Fail);
+        assert_eq!(initial_report.passed_sheets, 1);
+        assert_eq!(initial_report.failed_sheets, 1);
+        assert!(initial_report.schema_groups.is_empty());
+
+        // Reopen DB from disk and verify saved audit report loads with workbook_path + FAIL status
+        let (conn_before, _cat_before) = open_dataset_connection(&out_db).unwrap();
+        let loaded_before = load_saved_audit_report(&conn_before, &out_db)
+            .unwrap()
+            .expect("saved audit report exists");
+        assert_eq!(loaded_before.overall_status, ValidationStatus::Fail);
+        assert_eq!(loaded_before.failed_sheets, 1);
+        let failed_sheet = loaded_before
+            .sheets
+            .iter()
+            .find(|s| s.validation_status == ValidationStatus::Fail)
+            .expect("failed sheet present")
+            .clone();
+        assert_eq!(failed_sheet.workbook_path.as_deref(), Some(wb2_path.as_path()));
+        drop(conn_before);
+
+        // Create replacement valid Excel file with matching schema
+        let fixed_path = fixed_dir.join("02_fixed.xlsx");
+        {
+            let mut wb = Workbook::new();
+            let ws = wb.add_worksheet();
+            ws.set_name("Export Worksheet").unwrap();
+            ws.write_string(0, 0, "ACCT").unwrap();
+            ws.write_string(0, 1, "AMT").unwrap();
+            ws.write_string(1, 0, "00200").unwrap();
+            ws.write_number(1, 1, 750.25).unwrap();
+            ws.write_string(2, 0, "00300").unwrap();
+            ws.write_number(2, 1, 99.75).unwrap();
+            wb.save(&fixed_path).unwrap();
+        }
+
+        // Repair only the failed sheet in-place
+        let repaired_report = repair_sheets_in_db(
+            RepairConfig {
+                db_path: out_db.clone(),
+                repairs: vec![SheetRepairSpec {
+                    sheet_id: failed_sheet.sheet_id,
+                    source_path: fixed_path.clone(),
+                    source_sheet_name: "Export Worksheet".to_string(),
+                }],
+                perf: PerformanceConfig::default_for_32gb(),
+            },
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(repaired_report.overall_status, ValidationStatus::Pass);
+        assert_eq!(repaired_report.passed_sheets, 2);
+        assert_eq!(repaired_report.failed_sheets, 0);
+        assert_eq!(repaired_report.total_data_rows, 3);
+        assert_eq!(repaired_report.schema_groups.len(), 1);
+
+        // Verify untouched workbook 1 and repaired workbook 2 + combined view all work cleanly
+        let (conn_after, cat_after) = open_dataset_connection(&out_db).unwrap();
+        assert_eq!(cat_after.import_status, "COMPLETE");
+        assert_eq!(cat_after.schema_groups.len(), 1);
+
+        let comb_target = ActiveDatasetTarget::CombinedGroup {
+            group_id: cat_after.schema_groups[0].group_id,
+        };
+        let sum_res = query_dataset_summary(
+            &conn_after,
+            &cat_after,
+            &comb_target,
+            &GridFilter::default(),
+            &ManualTotalsRequest {
+                sum_cols: vec!["col_0002".to_string()],
+                net_pair: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(sum_res.stats.row_count, 3);
+        // 250.5 + 750.25 + 99.75 = 1100.50
+        assert!((sum_res.stats.column_sums[0].sum - 1100.50).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn test_23_parallel_parquet_ingest_no_extension_race() {
+    let tmp = TempTestDir::new("t23_parallel_parquet");
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    for i in 1..=6 {
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("Data").unwrap();
+        ws.write_string(0, 0, "ID").unwrap();
+        ws.write_string(0, 1, "AMT").unwrap();
+        for r in 1..=50u32 {
+            ws.write_string(r, 0, format!("W{i}-R{r}")).unwrap();
+            ws.write_number(r, 1, (r * i) as f64).unwrap();
+        }
+        wb.save(in_dir.join(format!("wb_{i:02}.xlsx"))).unwrap();
+    }
+
+    let out_db = tmp.join("parallel.duckdb");
+    let mut cfg = default_test_ingest_config(in_dir, out_db);
+    cfg.perf.max_workers = 4;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let report = run_lossless_ingest(cfg, cancel, |_| {}).unwrap();
+    assert_eq!(report.overall_status, ValidationStatus::Pass);
+    assert_eq!(report.passed_sheets, 6);
+    assert_eq!(report.failed_sheets, 0);
+    assert_eq!(report.total_data_rows, 300);
 }

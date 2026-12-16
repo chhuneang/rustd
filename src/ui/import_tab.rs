@@ -5,15 +5,16 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 
-use crate::audit::{ImportAuditReport, ValidationStatus};
+use crate::audit::{ImportAuditReport, SheetAuditRecord, ValidationStatus};
 use crate::header_detect::{scan_folder_structures, FolderScanResult, DEFAULT_PREVIEW_ROWS};
 use crate::header_mapper::{
     apply_profile_to_scan, auto_match_profile, build_profile_from_scan, default_profiles_dir,
     load_profiles, save_profile, set_manual_optional_role, MappingProfile,
 };
 use crate::ingest::{
-    format_file_size, run_lossless_ingest, ImportStage, IngestConfig, OutputFormat,
-    ParquetCompression, PerformanceConfig, ProgressSnapshot,
+    format_file_size, repair_sheets_in_db, run_lossless_ingest, ImportStage, IngestConfig,
+    OutputFormat, ParquetCompression, PerformanceConfig, ProgressSnapshot, RepairConfig,
+    SheetRepairSpec,
 };
 use crate::sample_gen::generate_sample_dataset;
 use crate::schema::{format_count, CanonicalCol};
@@ -21,7 +22,7 @@ use crate::theme::{
     self, ACCENT, BG_ELEVATED, BG_ROW_STRIPE, BORDER, DANGER, SUCCESS, TEXT_MUTED, TEXT_PRIMARY,
     WARNING,
 };
-use crate::xlsx_stream::index_to_excel_col;
+use crate::xlsx_stream::{index_to_excel_col, scan_workbook_preview};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportPanelTab {
@@ -29,11 +30,38 @@ pub enum ImportPanelTab {
     AuditReport,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditStatusFilter {
+    All,
+    Failed,
+    Warnings,
+    Passed,
+}
+
 pub enum ImportAction {
     None,
     PrepareWriteDb,
+    PrepareRepairDb(mpsc::Sender<()>),
     LoadDbAndNotify(PathBuf),
     SwitchToGrid,
+}
+
+struct ReplaceScanOutcome {
+    target_sheet_id: i64,
+    target_workbook_name: String,
+    target_sheet_name: String,
+    source_path: PathBuf,
+    sheet_names: Vec<String>,
+    error: Option<String>,
+}
+
+struct ReplaceSheetPickerState {
+    target_sheet_id: i64,
+    target_workbook_name: String,
+    target_sheet_name: String,
+    source_path: PathBuf,
+    available_sheets: Vec<String>,
+    selected_sheet_idx: usize,
 }
 
 enum ScanMsg {
@@ -74,11 +102,15 @@ pub struct ImportTabState {
 
     pub progress: Option<ProgressSnapshot>,
     pub report: Option<ImportAuditReport>,
+    pub audit_status_filter: AuditStatusFilter,
 
     cancel_flag: Arc<AtomicBool>,
     scan_rx: Option<Receiver<ScanMsg>>,
     ingest_rx: Option<Receiver<Result<ImportAuditReport, String>>>,
     progress_rx: Option<Receiver<ProgressSnapshot>>,
+    replace_scan_rx: Option<Receiver<ReplaceScanOutcome>>,
+    pending_sheet_picker: Option<ReplaceSheetPickerState>,
+    pending_repair_specs: Option<(PathBuf, Vec<SheetRepairSpec>)>,
 }
 
 impl Default for ImportTabState {
@@ -110,16 +142,41 @@ impl Default for ImportTabState {
             last_saved_bytes: 0,
             progress: None,
             report: None,
+            audit_status_filter: AuditStatusFilter::All,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             scan_rx: None,
             ingest_rx: None,
             progress_rx: None,
+            replace_scan_rx: None,
+            pending_sheet_picker: None,
+            pending_repair_specs: None,
         }
     }
 }
 
 impl ImportTabState {
-    pub fn poll_progress(&mut self) -> ImportAction {
+    pub fn load_existing_db_report(&mut self, db_path: PathBuf, report: ImportAuditReport) {
+        if self.is_running || self.is_scanning {
+            return;
+        }
+        self.output_path = db_path.display().to_string();
+        self.output_format = if report.output_format == "sharded_parquet" {
+            OutputFormat::ShardedParquet
+        } else {
+            OutputFormat::DuckDb
+        };
+        if let Some(ref sdir) = report.sharded_parquet_dir {
+            self.sharded_parquet_dir = sdir.display().to_string();
+        }
+        self.last_saved_path = Some(db_path);
+        self.last_saved_bytes = report.output_bytes;
+        self.report = Some(report);
+        self.active_panel = ImportPanelTab::AuditReport;
+        self.audit_status_filter = AuditStatusFilter::All;
+        self.last_error = None;
+    }
+
+    pub fn poll_progress(&mut self, ctx: &egui::Context) -> ImportAction {
         let mut finished_db: Option<PathBuf> = None;
 
         if let Some(rx) = &self.scan_rx {
@@ -212,6 +269,19 @@ impl ImportTabState {
             }
         }
 
+        if let Some(rx) = &self.replace_scan_rx {
+            if let Ok(outcome) = rx.try_recv() {
+                self.replace_scan_rx = None;
+                self.handle_replace_scan_outcome(outcome);
+            }
+        }
+
+        if let Some((db_path, specs)) = self.pending_repair_specs.take() {
+            let mut action = ImportAction::None;
+            self.start_repair(ctx.clone(), db_path, specs, &mut action);
+            return action;
+        }
+
         if let Some(db) = finished_db {
             ImportAction::LoadDbAndNotify(db)
         } else {
@@ -267,9 +337,11 @@ impl ImportTabState {
                 self.render_structure_preview_panel(ui);
             }
             ImportPanelTab::AuditReport => {
-                self.render_audit_report_panel(ui, ctx);
+                self.render_audit_report_panel(ui, ctx, &mut action);
             }
         }
+
+        self.render_replace_sheet_picker_modal(ctx, &mut action);
 
         action
     }
@@ -1075,8 +1147,13 @@ impl ImportTabState {
         }
     }
 
-    fn render_audit_report_panel(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(rep) = &self.report else {
+    fn render_audit_report_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        action: &mut ImportAction,
+    ) {
+        let Some(rep) = self.report.clone() else {
             theme::card_frame().show(ui, |ui| {
                 ui.label(
                     RichText::new("Run '6. Import All Original Data' to generate the source-to-import audit reconciliation report.")
@@ -1086,10 +1163,42 @@ impl ImportTabState {
             return;
         };
 
+        let busy = self.is_running || self.is_scanning || self.replace_scan_rx.is_some();
+        let mut retry_specs: Vec<SheetRepairSpec> = Vec::new();
+        let mut replace_target: Option<(i64, String, String, PathBuf)> = None;
+        let mut missing_retry_names: Vec<String> = Vec::new();
+
         theme::card_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Step 7: Data Completeness & Reconciliation Report");
                 theme::validation_badge(ui, rep.overall_status.as_str());
+                if rep.failed_sheets > 0
+                    && ui
+                        .add_enabled(
+                            !busy,
+                            theme::primary_button(&format!(
+                                "Retry All Failed ({})",
+                                rep.failed_sheets
+                            )),
+                        )
+                        .on_hover_text("Re-import only failed sheets in-place inside the existing database")
+                        .clicked()
+                {
+                    for s in &rep.sheets {
+                        if s.validation_status == ValidationStatus::Fail {
+                            if let Some(src) = self.resolve_sheet_source_path(s) {
+                                retry_specs.push(SheetRepairSpec {
+                                    sheet_id: s.sheet_id,
+                                    source_path: src,
+                                    source_sheet_name: s.sheet_name.clone(),
+                                });
+                            } else {
+                                missing_retry_names
+                                    .push(format!("{} :: {}", s.workbook_name, s.sheet_name));
+                            }
+                        }
+                    }
+                }
                 if ui.button("Copy Report").clicked() {
                     ctx.copy_text(rep.to_plain_text());
                 }
@@ -1178,6 +1287,39 @@ impl ImportTabState {
             }
 
             ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Filter:").color(TEXT_MUTED).size(11.5));
+                audit_filter_pill(
+                    ui,
+                    &mut self.audit_status_filter,
+                    AuditStatusFilter::All,
+                    &format!("All ({})", rep.total_sheets),
+                    ACCENT,
+                );
+                audit_filter_pill(
+                    ui,
+                    &mut self.audit_status_filter,
+                    AuditStatusFilter::Failed,
+                    &format!("Failed ({})", rep.failed_sheets),
+                    DANGER,
+                );
+                audit_filter_pill(
+                    ui,
+                    &mut self.audit_status_filter,
+                    AuditStatusFilter::Warnings,
+                    &format!("Warnings ({})", rep.warning_sheets),
+                    WARNING,
+                );
+                audit_filter_pill(
+                    ui,
+                    &mut self.audit_status_filter,
+                    AuditStatusFilter::Passed,
+                    &format!("Passed ({})", rep.passed_sheets),
+                    SUCCESS,
+                );
+            });
+
+            ui.add_space(6.0);
             let avail_h = ui.available_height().max(180.0);
             egui::ScrollArea::both()
                 .id_salt("audit_report_table_scroll")
@@ -1189,6 +1331,7 @@ impl ImportTabState {
                         .spacing([12.0, 4.0])
                         .show(ui, |ui| {
                             ui.strong("Status");
+                            ui.strong("Action");
                             ui.strong("Workbook");
                             ui.strong("Worksheet");
                             ui.strong("Dimension");
@@ -1201,7 +1344,84 @@ impl ImportTabState {
                             ui.end_row();
 
                             for s in &rep.sheets {
+                                let matches_filter = match self.audit_status_filter {
+                                    AuditStatusFilter::All => true,
+                                    AuditStatusFilter::Failed => {
+                                        s.validation_status == ValidationStatus::Fail
+                                    }
+                                    AuditStatusFilter::Warnings => {
+                                        s.validation_status == ValidationStatus::Warning
+                                    }
+                                    AuditStatusFilter::Passed => {
+                                        s.validation_status == ValidationStatus::Pass
+                                    }
+                                };
+                                if !matches_filter {
+                                    continue;
+                                }
+
                                 theme::validation_badge(ui, s.validation_status.as_str());
+
+                                if s.validation_status == ValidationStatus::Fail {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new("Retry").size(11.0),
+                                                ),
+                                            )
+                                            .on_hover_text(
+                                                "Re-import this sheet from its original path",
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(src) = self.resolve_sheet_source_path(s) {
+                                                retry_specs.push(SheetRepairSpec {
+                                                    sheet_id: s.sheet_id,
+                                                    source_path: src,
+                                                    source_sheet_name: s.sheet_name.clone(),
+                                                });
+                                            } else {
+                                                missing_retry_names.push(format!(
+                                                    "{} :: {}",
+                                                    s.workbook_name, s.sheet_name
+                                                ));
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new("Replace File...").size(11.0),
+                                                ),
+                                            )
+                                            .on_hover_text(
+                                                "Pick a replacement Excel file to repair this sheet in-place",
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(picked) = rfd::FileDialog::new()
+                                                .add_filter(
+                                                    "Excel Workbooks",
+                                                    &["xlsx", "xlsm", "xls", "xlsb", "ods"],
+                                                )
+                                                .pick_file()
+                                            {
+                                                replace_target = Some((
+                                                    s.sheet_id,
+                                                    s.workbook_name.clone(),
+                                                    s.sheet_name.clone(),
+                                                    picked,
+                                                ));
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    ui.label(RichText::new("—").color(TEXT_MUTED).size(11.0));
+                                }
+
                                 ui.label(&s.workbook_name);
                                 ui.label(&s.sheet_name);
                                 let dim = s
@@ -1279,6 +1499,276 @@ impl ImportTabState {
                             }
                         });
                 });
+        });
+
+        if !missing_retry_names.is_empty() && retry_specs.is_empty() {
+            self.last_error = Some(format!(
+                "Source file(s) not found on disk for: {}. Use 'Replace File...' to select the fixed Excel file(s).",
+                missing_retry_names.join(", ")
+            ));
+        } else if !missing_retry_names.is_empty() {
+            self.status_text = format!(
+                "Retrying {} sheet(s); skipped {} missing file(s) (use Replace File...).",
+                retry_specs.len(),
+                missing_retry_names.len()
+            );
+        }
+
+        if !retry_specs.is_empty() {
+            let db_path = self.active_repair_db_path(&rep);
+            self.start_repair(ctx.clone(), db_path, retry_specs, action);
+        } else if let Some((sheet_id, wb_name, sh_name, picked_path)) = replace_target {
+            self.start_replace_preview_scan(ctx.clone(), sheet_id, wb_name, sh_name, picked_path);
+        }
+    }
+
+    fn active_repair_db_path(&self, rep: &ImportAuditReport) -> PathBuf {
+        if let Some(ref p) = self.last_saved_path {
+            return p.clone();
+        }
+        if !rep.output_path.as_os_str().is_empty() {
+            return rep.output_path.clone();
+        }
+        PathBuf::from(self.output_path.trim())
+    }
+
+    fn resolve_sheet_source_path(&self, s: &SheetAuditRecord) -> Option<PathBuf> {
+        if let Some(ref p) = s.workbook_path {
+            if p.is_file() {
+                return Some(p.clone());
+            }
+        }
+        let cand = PathBuf::from(self.input_dir.trim()).join(&s.workbook_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        None
+    }
+
+    fn start_replace_preview_scan(
+        &mut self,
+        ctx: egui::Context,
+        target_sheet_id: i64,
+        target_workbook_name: String,
+        target_sheet_name: String,
+        source_path: PathBuf,
+    ) {
+        self.last_error = None;
+        self.status_text = format!("Inspecting replacement file {}...", source_path.display());
+        let (tx, rx) = mpsc::channel();
+        self.replace_scan_rx = Some(rx);
+        thread::spawn(move || {
+            let prev = scan_workbook_preview(&source_path, 5);
+            let outcome = if let Some(err) = prev.error {
+                ReplaceScanOutcome {
+                    target_sheet_id,
+                    target_workbook_name,
+                    target_sheet_name,
+                    source_path,
+                    sheet_names: Vec::new(),
+                    error: Some(err),
+                }
+            } else {
+                ReplaceScanOutcome {
+                    target_sheet_id,
+                    target_workbook_name,
+                    target_sheet_name,
+                    source_path,
+                    sheet_names: prev.sheets.into_iter().map(|s| s.sheet_name).collect(),
+                    error: None,
+                }
+            };
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_replace_scan_outcome(&mut self, outcome: ReplaceScanOutcome) {
+        if let Some(err) = outcome.error {
+            self.last_error = Some(format!(
+                "Could not open replacement workbook {}: {err}",
+                outcome.source_path.display()
+            ));
+            return;
+        }
+        if outcome.sheet_names.is_empty() {
+            self.last_error = Some(format!(
+                "Replacement workbook {} contains no readable worksheets.",
+                outcome.source_path.display()
+            ));
+            return;
+        }
+
+        let Some(rep) = &self.report else {
+            return;
+        };
+        let db_path = self.active_repair_db_path(rep);
+
+        // Case 1: Single-sheet replacement file -> map directly to the clicked failed sheet
+        if outcome.sheet_names.len() == 1 {
+            let spec = SheetRepairSpec {
+                sheet_id: outcome.target_sheet_id,
+                source_path: outcome.source_path,
+                source_sheet_name: outcome.sheet_names[0].clone(),
+            };
+            self.pending_repair_specs = Some((db_path, vec![spec]));
+            return;
+        }
+
+        // Case 2: Multiple sheets in replacement file; check if clicked failed sheet name matches
+        let match_name = |target: &str| -> Option<String> {
+            outcome
+                .sheet_names
+                .iter()
+                .find(|n| n.as_str() == target)
+                .or_else(|| {
+                    outcome
+                        .sheet_names
+                        .iter()
+                        .find(|n| n.eq_ignore_ascii_case(target))
+                })
+                .cloned()
+        };
+
+        if match_name(&outcome.target_sheet_name).is_some() {
+            // Repair all failed sheets of this workbook that exist in the chosen replacement file
+            let mut specs = Vec::new();
+            for s in &rep.sheets {
+                if s.validation_status == ValidationStatus::Fail
+                    && s.workbook_name == outcome.target_workbook_name
+                {
+                    if let Some(matched) = match_name(&s.sheet_name) {
+                        specs.push(SheetRepairSpec {
+                            sheet_id: s.sheet_id,
+                            source_path: outcome.source_path.clone(),
+                            source_sheet_name: matched,
+                        });
+                    }
+                }
+            }
+            if !specs.is_empty() {
+                self.pending_repair_specs = Some((db_path, specs));
+                return;
+            }
+        }
+
+        // Case 3: Multi-sheet replacement file with no name match -> pop up sheet picker modal
+        self.pending_sheet_picker = Some(ReplaceSheetPickerState {
+            target_sheet_id: outcome.target_sheet_id,
+            target_workbook_name: outcome.target_workbook_name,
+            target_sheet_name: outcome.target_sheet_name,
+            source_path: outcome.source_path,
+            available_sheets: outcome.sheet_names,
+            selected_sheet_idx: 0,
+        });
+    }
+
+    fn render_replace_sheet_picker_modal(
+        &mut self,
+        ctx: &egui::Context,
+        action: &mut ImportAction,
+    ) {
+        let Some(mut picker) = self.pending_sheet_picker.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut confirmed = false;
+
+        egui::Window::new("Select Replacement Worksheet")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.label(format!(
+                    "Replacing failed sheet: {} :: {}",
+                    picker.target_workbook_name, picker.target_sheet_name
+                ));
+                ui.label(
+                    RichText::new(format!("From file: {}", picker.source_path.display()))
+                        .color(TEXT_MUTED)
+                        .size(11.5),
+                );
+                ui.add_space(6.0);
+                ui.strong("Choose worksheet in replacement file:");
+                for (idx, name) in picker.available_sheets.iter().enumerate() {
+                    ui.radio_value(&mut picker.selected_sheet_idx, idx, name);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(theme::primary_button("Replace Sheet")).clicked() {
+                        confirmed = true;
+                        keep_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if confirmed {
+            if let Some(chosen) = picker
+                .available_sheets
+                .get(picker.selected_sheet_idx)
+                .cloned()
+            {
+                if let Some(rep) = self.report.clone() {
+                    let db_path = self.active_repair_db_path(&rep);
+                    let spec = SheetRepairSpec {
+                        sheet_id: picker.target_sheet_id,
+                        source_path: picker.source_path,
+                        source_sheet_name: chosen,
+                    };
+                    self.start_repair(ctx.clone(), db_path, vec![spec], action);
+                }
+            }
+        } else if keep_open {
+            self.pending_sheet_picker = Some(picker);
+        }
+    }
+
+    fn start_repair(
+        &mut self,
+        ctx: egui::Context,
+        db_path: PathBuf,
+        repairs: Vec<SheetRepairSpec>,
+        action: &mut ImportAction,
+    ) {
+        self.is_running = true;
+        self.last_error = None;
+        self.progress = None;
+        self.cancel_flag.store(false, Ordering::Relaxed);
+        self.status_text = format!(
+            "Repairing {} failed sheet(s) in {}...",
+            repairs.len(),
+            db_path.display()
+        );
+
+        let (ack_tx, ack_rx) = mpsc::channel::<()>();
+        *action = ImportAction::PrepareRepairDb(ack_tx);
+
+        let (prog_tx, prog_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        self.progress_rx = Some(prog_rx);
+        self.ingest_rx = Some(done_rx);
+
+        let cancel = Arc::clone(&self.cancel_flag);
+        let perf = self.perf.clone();
+        thread::spawn(move || {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(5));
+            let ctx_p = ctx.clone();
+            let cfg = RepairConfig {
+                db_path,
+                repairs,
+                perf,
+            };
+            let res = repair_sheets_in_db(cfg, cancel, move |snap| {
+                let _ = prog_tx.send(snap);
+                ctx_p.request_repaint();
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = done_tx.send(res);
+            ctx.request_repaint();
         });
     }
 
@@ -1392,6 +1882,29 @@ fn tab_pill(ui: &mut egui::Ui, current: &mut ImportPanelTab, target: ImportPanel
     let btn = egui::Button::new(RichText::new(label).color(text_col).size(12.0).strong())
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, if active { ACCENT } else { BORDER }));
+    if ui.add(btn).clicked() {
+        *current = target;
+    }
+}
+
+fn audit_filter_pill(
+    ui: &mut egui::Ui,
+    current: &mut AuditStatusFilter,
+    target: AuditStatusFilter,
+    label: &str,
+    accent_col: Color32,
+) {
+    let active = *current == target;
+    let fill = if active {
+        accent_col.gamma_multiply(0.24)
+    } else {
+        BG_ELEVATED
+    };
+    let text_col = if active { accent_col } else { TEXT_PRIMARY };
+    let border_col = if active { accent_col } else { BORDER };
+    let btn = egui::Button::new(RichText::new(label).color(text_col).size(11.5).strong())
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border_col));
     if ui.add(btn).clicked() {
         *current = target;
     }
