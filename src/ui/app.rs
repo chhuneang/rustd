@@ -1,6 +1,8 @@
 use eframe::egui::{self, Color32, RichText, Stroke};
 
-use crate::theme::{self, ACCENT, BG_ELEVATED, BG_SURFACE, BORDER, SUCCESS, TEXT_MUTED, TEXT_PRIMARY};
+use crate::theme::{
+    self, ACCENT, BG_ELEVATED, BG_SURFACE, BORDER, SUCCESS, TEXT_MUTED, TEXT_PRIMARY,
+};
 use crate::ui::grid_tab::GridTabState;
 use crate::ui::import_tab::{ImportAction, ImportTabState};
 use crate::worker::{DbWorker, WorkerResponse};
@@ -33,54 +35,56 @@ impl RustdApp {
     fn drain_worker(&mut self) {
         while let Some(resp) = self.worker.try_recv() {
             match resp {
-                WorkerResponse::DbOpened {
-                    path,
-                    is_writable,
-                    result,
-                } => {
-                    self.grid_tab
-                        .on_db_opened(&self.worker, path, is_writable, result);
+                WorkerResponse::DbOpened { path, result } => {
+                    self.grid_tab.on_db_opened(&self.worker, path, result);
                 }
                 WorkerResponse::SummaryReady {
                     query_id,
                     elapsed_ms,
                     result,
                 } => {
-                    self.grid_tab
-                        .on_summary_ready(query_id, elapsed_ms, result);
+                    self.grid_tab.on_summary_ready(query_id, elapsed_ms, result);
                 }
                 WorkerResponse::SliceReady {
                     query_id,
                     offset,
+                    col_slice_start,
                     elapsed_ms,
                     rows,
                     error,
                 } => {
-                    self.grid_tab
-                        .on_slice_ready(query_id, offset, elapsed_ms, rows, error);
+                    self.grid_tab.on_slice_ready(
+                        query_id,
+                        offset,
+                        col_slice_start,
+                        elapsed_ms,
+                        rows,
+                        error,
+                    );
                 }
                 WorkerResponse::DistinctReady {
                     request_id,
-                    col,
+                    col_id,
                     result,
                 } => {
-                    self.grid_tab.on_distinct_ready(request_id, col, result);
+                    self.grid_tab.on_distinct_ready(request_id, col_id, result);
                 }
                 WorkerResponse::RangeStatsReady {
                     query_id,
                     range,
                     result,
                 } => {
-                    self.grid_tab
-                        .on_range_stats_ready(query_id, range, result);
+                    self.grid_tab.on_range_stats_ready(query_id, range, result);
                 }
-                WorkerResponse::EditsApplied {
-                    count,
-                    is_undo,
-                    result,
-                } => {
+                WorkerResponse::CellInspectorReady { request_id, result } => {
+                    self.grid_tab.on_cell_inspector_ready(request_id, result);
+                }
+                WorkerResponse::SqlAnalysisReady { request_id, result } => {
+                    self.grid_tab.on_sql_analysis_ready(request_id, result);
+                }
+                WorkerResponse::OptionalGlRolesUpdated { sheet_id, result } => {
                     self.grid_tab
-                        .on_edits_applied(&self.worker, count, is_undo, result);
+                        .on_optional_roles_updated(&self.worker, sheet_id, result);
                 }
                 WorkerResponse::ExportDone { kind, path, result } => {
                     self.grid_tab.on_export_done(kind, path, result);
@@ -101,7 +105,6 @@ impl eframe::App for RustdApp {
             ImportAction::PrepareWriteDb | ImportAction::SwitchToGrid | ImportAction::None => {}
         }
 
-        // Compact ~38px top header bar
         egui::TopBottomPanel::top("top_bar")
             .exact_height(38.0)
             .frame(
@@ -112,14 +115,14 @@ impl eframe::App for RustdApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    theme::pill_badge(ui, "rustd v2", ACCENT.gamma_multiply(0.25), ACCENT);
+                    theme::pill_badge(ui, "rustd v3", ACCENT.gamma_multiply(0.25), ACCENT);
                     ui.add_space(6.0);
 
                     tab_button(
                         ui,
                         &mut self.tab,
                         ActiveTab::Import,
-                        "1. Clean & Import",
+                        "1. Import & Reconcile",
                     );
                     tab_button(
                         ui,
@@ -140,17 +143,10 @@ impl eframe::App for RustdApp {
                         }
 
                         if let Some(db) = &self.grid_tab.db_path {
-                            let label = db
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("dataset");
+                            let label =
+                                db.file_name().and_then(|s| s.to_str()).unwrap_or("dataset");
                             if self.grid_tab.db_ready {
-                                theme::pill_badge(
-                                    ui,
-                                    label,
-                                    SUCCESS.gamma_multiply(0.18),
-                                    SUCCESS,
-                                );
+                                theme::pill_badge(ui, label, SUCCESS.gamma_multiply(0.18), SUCCESS);
                             } else {
                                 theme::pill_badge(ui, label, BG_ELEVATED, TEXT_MUTED);
                             }
