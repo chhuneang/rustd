@@ -232,66 +232,75 @@ where
 
     let total_workbooks = files.len();
     let workers = max_workers.clamp(1, 6).min(total_workbooks);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .build()
-        .unwrap_or_else(|_| rayon::ThreadPoolBuilder::new().build().unwrap());
+    let pool = if workers > 1 {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .ok()
+    } else {
+        None
+    };
 
     let done_counter = AtomicUsize::new(0);
-    let previews: Vec<WorkbookPreviewData> = if workers == 1 {
-        let mut out = Vec::with_capacity(files.len());
-        for p in &files {
+    let previews: Vec<WorkbookPreviewData> = match pool {
+        None => {
+            let mut out = Vec::with_capacity(files.len());
+            for p in &files {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("Workbook scan cancelled by user");
+                }
+                let prev = scan_workbook_preview(p, preview_rows);
+                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                on_workbook_done(done, total_workbooks, &prev.workbook_name);
+                out.push(prev);
+            }
+            out
+        }
+        Some(pool) => {
+            // Bounded parallel scan with channel progress if needed
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let out = std::thread::scope(|s| {
+                let worker_handle = s.spawn(|| {
+                    let res: Vec<WorkbookPreviewData> = pool.install(|| {
+                        files
+                            .par_iter()
+                            .map(|p| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return WorkbookPreviewData {
+                                        workbook_path: p.clone(),
+                                        workbook_name: p
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("unknown.xlsx")
+                                            .to_string(),
+                                        date_system: DateSystem::Date1900,
+                                        sheets: Vec::new(),
+                                        unsupported_features: Vec::new(),
+                                        error: Some("Scan cancelled by user".to_string()),
+                                    };
+                                }
+                                let prev = scan_workbook_preview(p, preview_rows);
+                                let _ = tx.send(prev.workbook_name.clone());
+                                prev
+                            })
+                            .collect()
+                    });
+                    drop(tx);
+                    res
+                });
+                while let Ok(wb_name) = rx.recv() {
+                    let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    on_workbook_done(done, total_workbooks, &wb_name);
+                }
+                worker_handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Workbook scan worker thread panicked"))
+            })?;
             if cancel.load(Ordering::Relaxed) {
                 bail!("Workbook scan cancelled by user");
             }
-            let prev = scan_workbook_preview(p, preview_rows);
-            let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            on_workbook_done(done, total_workbooks, &prev.workbook_name);
-            out.push(prev);
+            out
         }
-        out
-    } else {
-        // Bounded parallel scan with channel progress if needed
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let out = std::thread::scope(|s| {
-            let worker_handle = s.spawn(|| {
-                let res: Vec<WorkbookPreviewData> = pool.install(|| {
-                    files
-                        .par_iter()
-                        .map(|p| {
-                            if cancel.load(Ordering::Relaxed) {
-                                return WorkbookPreviewData {
-                                    workbook_path: p.clone(),
-                                    workbook_name: p
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("unknown.xlsx")
-                                        .to_string(),
-                                    date_system: DateSystem::Date1900,
-                                    sheets: Vec::new(),
-                                    unsupported_features: Vec::new(),
-                                    error: Some("Scan cancelled by user".to_string()),
-                                };
-                            }
-                            let prev = scan_workbook_preview(p, preview_rows);
-                            let _ = tx.send(prev.workbook_name.clone());
-                            prev
-                        })
-                        .collect()
-                });
-                drop(tx);
-                res
-            });
-            while let Ok(wb_name) = rx.recv() {
-                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                on_workbook_done(done, total_workbooks, &wb_name);
-            }
-            worker_handle.join().expect("scan worker panicked")
-        });
-        if cancel.load(Ordering::Relaxed) {
-            bail!("Workbook scan cancelled by user");
-        }
-        out
     };
 
     let mut sheets = Vec::new();
@@ -554,6 +563,7 @@ pub fn suggest_header_selection(
                     continue;
                 }
                 let hdr_trimmed = c.value.as_deref().unwrap_or("").trim();
+                let hdr_is_literal = looks_like_data_literal(hdr_trimmed);
                 let mut below_non_empty = 0usize;
                 let mut below_typed_or_literal = 0usize;
                 let mut below_diff_values = 0usize;
@@ -574,10 +584,16 @@ pub fn suggest_header_selection(
                     }
                 }
 
-                if below_non_empty > 0 && below_typed_or_literal * 2 >= below_non_empty {
+                if !hdr_is_literal
+                    && below_non_empty > 0
+                    && below_typed_or_literal * 2 >= below_non_empty
+                {
                     contrast_cols += 1;
                     score += 15;
-                } else if below_non_empty > 0 && below_diff_values == below_non_empty {
+                } else if !hdr_is_literal
+                    && below_non_empty > 0
+                    && below_diff_values == below_non_empty
+                {
                     score += 4;
                 }
             }
@@ -617,16 +633,24 @@ pub fn suggest_header_selection(
     }
 
     // Also check if best_row is row 1 (or first populated) with NO type contrast AND contains data-like literals
+    let first_non_empty = best_row.cells.iter().filter(|c| c.value.is_some()).count();
     let first_has_data_literals = best_row.cells.iter().any(|c| {
         c.cell_type != CellType::String
             || c.value
                 .as_deref()
                 .is_some_and(|v| looks_like_data_literal(v.trim()))
     });
+    let first_all_data_literals = first_non_empty > 0
+        && best_row.cells.iter().all(|c| {
+            c.value.is_none()
+                || c.cell_type != CellType::String
+                || c.value
+                    .as_deref()
+                    .is_some_and(|v| looks_like_data_literal(v.trim()))
+        });
     if best_pop_idx == 0
         && best_contrast_cols == 0
-        && first_has_data_literals
-        && best_non_string_cnt > 0
+        && ((first_has_data_literals && best_non_string_cnt > 0) || first_all_data_literals)
     {
         return HeaderSelection {
             has_header_row: false,
@@ -771,18 +795,28 @@ pub fn build_columns_for_selection(
         }
         let sr = selection.header_start_row.unwrap_or(1);
         let er = selection.header_end_row.unwrap_or(sr);
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
+        let mut seen_merge_origins: Vec<(u64, usize)> = Vec::new();
 
         for r in sr..=er {
             let direct = cell_value_at(r, col_pos);
             let resolved = if direct.as_deref().is_some_and(|s| !s.is_empty()) {
                 direct
+            } else if let Some(m) = merged_cells.iter().find(|m| {
+                m.start_row <= r && r <= m.end_row && m.start_col <= col_pos && col_pos <= m.end_col
+            }) {
+                // Avoid repeating the same vertical/2D merged cell across consecutive header rows
+                let origin = (m.start_row, m.start_col);
+                if (m.start_row >= sr && origin.0 < r && origin.1 == col_pos)
+                    || seen_merge_origins.contains(&origin)
+                {
+                    None
+                } else {
+                    seen_merge_origins.push(origin);
+                    cell_value_at(m.start_row, m.start_col)
+                }
             } else {
-                // Check horizontal merged region on row `r` covering `(r, col_pos)`
-                merged_cells
-                    .iter()
-                    .find(|m| m.start_row == r && m.start_col <= col_pos && col_pos <= m.end_col)
-                    .and_then(|m| cell_value_at(m.start_row, m.start_col))
+                None
             };
             if let Some(txt) = resolved {
                 if !txt.trim().is_empty() || !txt.is_empty() {
@@ -1131,5 +1165,64 @@ mod tests {
         assert_eq!(mcols[0].display_header, "TRN_DT");
         assert_eq!(mcols[2].display_header, "Local Currency / DR");
         assert_eq!(mcols[3].display_header, "Local Currency / CR");
+    }
+
+    #[test]
+    fn detects_all_string_data_literals_as_headerless_and_resolves_vertical_header_merges() {
+        let string_data = vec![
+            mk_row(
+                1,
+                vec![
+                    (0, "2025-01-01", CellType::String),
+                    (1, "00100", CellType::String),
+                    (2, "$500.25", CellType::String),
+                ],
+            ),
+            mk_row(
+                2,
+                vec![
+                    (0, "2025-01-02", CellType::String),
+                    (1, "00200", CellType::String),
+                    (2, "$250.00", CellType::String),
+                ],
+            ),
+        ];
+        let sel = suggest_header_selection(&string_data, &[], 3);
+        assert!(!sel.has_header_row);
+        assert_eq!(sel.confidence, HeaderConfidence::HeaderlessSuggested);
+
+        // Vertical merge A2:A3 inside a 2-row header (rows 2..=3) should not duplicate "Account"
+        let vert_rows = vec![
+            mk_row(2, vec![(0, "Account", CellType::String), (1, "Amounts", CellType::String)]),
+            mk_row(3, vec![(1, "DR", CellType::String), (2, "CR", CellType::String)]),
+        ];
+        let vert_merges = vec![
+            MergedRegion {
+                start_row: 2,
+                start_col: 0,
+                end_row: 3,
+                end_col: 0,
+                ref_str: "A2:A3".to_string(),
+            },
+            MergedRegion {
+                start_row: 2,
+                start_col: 1,
+                end_row: 2,
+                end_col: 2,
+                ref_str: "B2:C2".to_string(),
+            },
+        ];
+        let vsel = HeaderSelection {
+            has_header_row: true,
+            header_start_row: Some(2),
+            header_end_row: Some(3),
+            data_start_row: 4,
+            confidence: HeaderConfidence::High,
+            reason: "test".into(),
+        };
+        let vcols = build_columns_for_selection(&vert_rows, &vert_merges, Some(3), 3, &vsel);
+        assert_eq!(vcols[0].display_header, "Account");
+        assert_eq!(vcols[1].display_header, "Amounts / DR");
+        assert_eq!(vcols[2].display_header, "Amounts / CR");
     }
 }

@@ -132,7 +132,7 @@ impl eframe::App for RustdApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    theme::pill_badge(ui, "rustd v3", ACCENT.gamma_multiply(0.25), ACCENT);
+                    theme::pill_badge(ui, "rustd v4.1", ACCENT.gamma_multiply(0.25), ACCENT);
                     ui.add_space(6.0);
 
                     tab_button(

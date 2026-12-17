@@ -175,219 +175,121 @@ impl Drop for DbWorker {
     }
 }
 
-fn worker_loop(
-    req_rx: Receiver<WorkerRequest>,
+type LatestSliceReq = (
+    u64,
+    ActiveDatasetTarget,
+    usize,
+    usize,
+    GridFilter,
+    Option<SortSpec>,
+    usize,
+    usize,
+);
+type LatestRangeStatsReq = (
+    u64,
+    ActiveDatasetTarget,
+    CellRange,
+    GridFilter,
+    Option<SortSpec>,
+);
+type LatestInspectorReq = (
+    u64,
+    ActiveDatasetTarget,
+    i64,
+    DynamicColumn,
+    Option<String>,
+    String,
+);
+type RoleUpdateReq = (i64, Vec<(String, Option<CanonicalCol>)>);
+
+#[derive(Default)]
+struct CoalescedBatch {
+    latest_summary: Option<(u64, ActiveDatasetTarget, GridFilter, ManualTotalsRequest)>,
+    latest_slice: Option<LatestSliceReq>,
+    latest_distinct: Option<(u64, ActiveDatasetTarget, String, GridFilter, String)>,
+    latest_range_stats: Option<LatestRangeStatsReq>,
+    latest_inspector: Option<LatestInspectorReq>,
+    latest_sql: Option<(u64, String)>,
+    role_updates: Vec<RoleUpdateReq>,
+    exports: Vec<WorkerRequest>,
+}
+
+impl CoalescedBatch {
+    fn clear_queries(&mut self) {
+        self.latest_summary = None;
+        self.latest_slice = None;
+        self.latest_distinct = None;
+        self.latest_range_stats = None;
+        self.latest_inspector = None;
+        self.latest_sql = None;
+    }
+
+    fn has_side_effects(&self) -> bool {
+        !self.role_updates.is_empty() || !self.exports.is_empty()
+    }
+}
+
+struct WorkerState {
+    conn: Option<Connection>,
+    catalog: Option<DatasetCatalog>,
+    opened_path: Option<PathBuf>,
     resp_tx: Sender<WorkerResponse>,
     ctx: egui::Context,
-) {
-    let mut conn: Option<Connection> = None;
-    let mut catalog: Option<DatasetCatalog> = None;
-    let mut opened_path: Option<PathBuf> = None;
+}
 
-    while let Ok(first) = req_rx.recv() {
-        let mut pending = vec![first];
-        while let Ok(more) = req_rx.try_recv() {
-            pending.push(more);
-        }
+impl WorkerState {
+    fn close_db(&mut self) {
+        self.conn = None;
+        self.catalog = None;
+        self.opened_path = None;
+    }
 
-        type LatestSliceReq = (
-            u64,
-            ActiveDatasetTarget,
-            usize,
-            usize,
-            GridFilter,
-            Option<SortSpec>,
-            usize,
-            usize,
-        );
-        type LatestRangeStatsReq = (
-            u64,
-            ActiveDatasetTarget,
-            CellRange,
-            GridFilter,
-            Option<SortSpec>,
-        );
-        type LatestInspectorReq = (
-            u64,
-            ActiveDatasetTarget,
-            i64,
-            DynamicColumn,
-            Option<String>,
-            String,
-        );
-        type RoleUpdateReq = (i64, Vec<(String, Option<CanonicalCol>)>);
+    fn send_resp(&self, resp: WorkerResponse) {
+        let _ = self.resp_tx.send(resp);
+        self.ctx.request_repaint();
+    }
 
-        let mut shutdown = false;
-        let mut close_db = false;
-        let mut close_acks: Vec<Sender<()>> = Vec::new();
-        let mut open_db: Option<PathBuf> = None;
-        let mut latest_summary: Option<(u64, ActiveDatasetTarget, GridFilter, ManualTotalsRequest)> =
-            None;
-        let mut latest_slice: Option<LatestSliceReq> = None;
-        let mut latest_distinct: Option<(u64, ActiveDatasetTarget, String, GridFilter, String)> =
-            None;
-        let mut latest_range_stats: Option<LatestRangeStatsReq> = None;
-        let mut latest_inspector: Option<LatestInspectorReq> = None;
-        let mut latest_sql: Option<(u64, String)> = None;
-        let mut role_updates: Vec<RoleUpdateReq> = Vec::new();
-        let mut exports: Vec<WorkerRequest> = Vec::new();
-
-        for req in pending {
-            match req {
-                WorkerRequest::Shutdown => shutdown = true,
-                WorkerRequest::CloseDb => {
-                    close_db = true;
-                    open_db = None;
-                    latest_summary = None;
-                    latest_slice = None;
-                    latest_distinct = None;
-                    latest_range_stats = None;
-                    latest_inspector = None;
-                    latest_sql = None;
-                }
-                WorkerRequest::CloseDbAndAck(ack) => {
-                    close_db = true;
-                    close_acks.push(ack);
-                    open_db = None;
-                    latest_summary = None;
-                    latest_slice = None;
-                    latest_distinct = None;
-                    latest_range_stats = None;
-                    latest_inspector = None;
-                    latest_sql = None;
-                }
-                WorkerRequest::OpenDb(p) => {
-                    close_db = false;
-                    open_db = Some(p);
-                }
-                WorkerRequest::QuerySummary {
-                    query_id,
-                    target,
-                    filter,
-                    manual_totals,
-                } => {
-                    latest_summary = Some((query_id, target, filter, manual_totals));
-                }
-                WorkerRequest::QuerySlice {
-                    query_id,
-                    target,
-                    col_slice_start,
-                    col_slice_count,
-                    filter,
-                    sort,
-                    offset,
-                    limit,
-                } => {
-                    latest_slice = Some((
-                        query_id,
-                        target,
-                        col_slice_start,
-                        col_slice_count,
-                        filter,
-                        sort,
-                        offset,
-                        limit,
-                    ));
-                }
-                WorkerRequest::QueryDistinct {
-                    request_id,
-                    target,
-                    col_id,
-                    filter,
-                    search,
-                } => {
-                    latest_distinct = Some((request_id, target, col_id, filter, search));
-                }
-                WorkerRequest::QueryRangeStats {
-                    query_id,
-                    target,
-                    range,
-                    filter,
-                    sort,
-                } => {
-                    latest_range_stats = Some((query_id, target, range, filter, sort));
-                }
-                WorkerRequest::QueryCellInspector {
-                    request_id,
-                    target,
-                    excel_row,
-                    col,
-                    raw_value,
-                    cell_types,
-                } => {
-                    latest_inspector =
-                        Some((request_id, target, excel_row, col, raw_value, cell_types));
-                }
-                WorkerRequest::RunSqlAnalysis { request_id, sql } => {
-                    latest_sql = Some((request_id, sql));
-                }
-                WorkerRequest::UpdateOptionalGlRoles { sheet_id, roles } => {
-                    role_updates.push((sheet_id, roles));
-                }
-                exp @ (WorkerRequest::ExportCsv { .. }
-                | WorkerRequest::ExportXlsx { .. }
-                | WorkerRequest::ExportParquet { .. }) => exports.push(exp),
+    fn open_db(&mut self, path: PathBuf) {
+        self.close_db();
+        let (result, saved_report) = match open_dataset_connection(&path) {
+            Ok((c, cat)) => {
+                let rep = if cat.is_legacy_or_external {
+                    None
+                } else {
+                    load_saved_audit_report(&c, &path)
+                        .ok()
+                        .flatten()
+                        .map(Box::new)
+                };
+                self.conn = Some(c);
+                self.catalog = Some(cat.clone());
+                self.opened_path = Some(path.clone());
+                (Ok(cat), rep)
             }
-        }
+            Err(e) => (Err(format!("{e:#}")), None),
+        };
+        self.send_resp(WorkerResponse::DbOpened {
+            path,
+            result,
+            saved_report,
+        });
+    }
 
-        if shutdown {
-            drop(conn);
-            for ack in close_acks {
-                let _ = ack.send(());
-            }
-            break;
-        }
-
-        if close_db || !close_acks.is_empty() {
-            conn = None;
-            catalog = None;
-            opened_path = None;
-            for ack in close_acks {
-                let _ = ack.send(());
-            }
-        }
-
-        if let Some(path) = open_db {
-            conn = None;
-            catalog = None;
-            opened_path = None;
-            let (result, saved_report) = match open_dataset_connection(&path) {
-                Ok((c, cat)) => {
-                    let rep = if cat.is_legacy_or_external {
-                        None
-                    } else {
-                        load_saved_audit_report(&c, &path)
-                            .ok()
-                            .flatten()
-                            .map(Box::new)
-                    };
-                    conn = Some(c);
-                    catalog = Some(cat.clone());
-                    opened_path = Some(path.clone());
-                    (Ok(cat), rep)
-                }
-                Err(e) => (Err(format!("{e:#}")), None),
-            };
-            let _ = resp_tx.send(WorkerResponse::DbOpened {
-                path,
-                result,
-                saved_report,
-            });
-            ctx.request_repaint();
-        }
-
-        for (sheet_id, roles) in role_updates {
-            let result = match (conn.as_ref(), catalog.as_ref(), opened_path.as_ref()) {
+    fn flush_side_effects(&mut self, batch: &mut CoalescedBatch) {
+        for (sheet_id, roles) in batch.role_updates.drain(..) {
+            let path_opt = self.opened_path.clone();
+            let result = match (self.conn.as_ref(), self.catalog.as_ref(), path_opt.as_ref()) {
                 (Some(c), Some(cat), Some(path)) => {
                     if let Some(sheet) = cat.find_sheet(sheet_id) {
                         match update_optional_gl_roles(c, sheet, &roles) {
                             Ok(()) => {
-                                // Reload catalog cleanly from disk/connection
-                                drop(conn.take());
+                                // Drop current handle cleanly before reopening to reload catalog.
+                                self.close_db();
                                 match open_dataset_connection(path) {
                                     Ok((new_c, new_cat)) => {
-                                        conn = Some(new_c);
-                                        catalog = Some(new_cat.clone());
+                                        self.conn = Some(new_c);
+                                        self.catalog = Some(new_cat.clone());
+                                        self.opened_path = Some(path.clone());
                                         Ok(new_cat)
                                     }
                                     Err(e) => Err(format!("{e:#}")),
@@ -401,12 +303,114 @@ fn worker_loop(
                 }
                 _ => Err("No dataset open".to_string()),
             };
-            let _ = resp_tx.send(WorkerResponse::OptionalGlRolesUpdated { sheet_id, result });
-            ctx.request_repaint();
+            self.send_resp(WorkerResponse::OptionalGlRolesUpdated { sheet_id, result });
         }
 
-        if let Some((query_id, target, filter, manual_totals)) = latest_summary {
-            let (elapsed_ms, result) = match (conn.as_ref(), catalog.as_ref()) {
+        for exp in batch.exports.drain(..) {
+            match exp {
+                WorkerRequest::ExportCsv {
+                    target,
+                    filter,
+                    sort,
+                    path,
+                } => {
+                    let result = match (self.conn.as_ref(), self.catalog.as_ref()) {
+                        (Some(c), Some(cat)) => {
+                            export_dataset_csv(c, cat, &target, &filter, sort.as_ref(), &path)
+                                .map(|rows| {
+                                    let size = std::fs::metadata(&path)
+                                        .map(|m| format!(" ({})", format_file_size(m.len())))
+                                        .unwrap_or_default();
+                                    format!(
+                                        "Saved to device{size}: {} rows -> {}",
+                                        format_count(rows as i64),
+                                        path.display()
+                                    )
+                                })
+                                .map_err(|e| format!("{e:#}"))
+                        }
+                        _ => Err("No dataset open".to_string()),
+                    };
+                    self.send_resp(WorkerResponse::ExportDone {
+                        kind: "CSV",
+                        path,
+                        result,
+                    });
+                }
+                WorkerRequest::ExportXlsx {
+                    target,
+                    filter,
+                    sort,
+                    path,
+                } => {
+                    let result = match (self.conn.as_ref(), self.catalog.as_ref()) {
+                        (Some(c), Some(cat)) => {
+                            export_dataset_xlsx(c, cat, &target, &filter, sort.as_ref(), &path)
+                                .map(|(rows, truncated)| {
+                                    let size = std::fs::metadata(&path)
+                                        .map(|m| format!(" ({})", format_file_size(m.len())))
+                                        .unwrap_or_default();
+                                    if truncated {
+                                        format!(
+                                            "Saved to device{size}: {} rows (Excel 1,048,575-row limit) -> {}",
+                                            format_count(rows as i64),
+                                            path.display()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Saved to device{size}: {} rows -> {}",
+                                            format_count(rows as i64),
+                                            path.display()
+                                        )
+                                    }
+                                })
+                                .map_err(|e| format!("{e:#}"))
+                        }
+                        _ => Err("No dataset open".to_string()),
+                    };
+                    self.send_resp(WorkerResponse::ExportDone {
+                        kind: "XLSX",
+                        path,
+                        result,
+                    });
+                }
+                WorkerRequest::ExportParquet {
+                    target,
+                    filter,
+                    sort,
+                    path,
+                } => {
+                    let result = match (self.conn.as_ref(), self.catalog.as_ref()) {
+                        (Some(c), Some(cat)) => {
+                            export_dataset_parquet(c, cat, &target, &filter, sort.as_ref(), &path)
+                                .map(|rows| {
+                                    let size = std::fs::metadata(&path)
+                                        .map(|m| format!(" ({})", format_file_size(m.len())))
+                                        .unwrap_or_default();
+                                    format!(
+                                        "Saved Parquet{size}: {} rows -> {}",
+                                        format_count(rows as i64),
+                                        path.display()
+                                    )
+                                })
+                                .map_err(|e| format!("{e:#}"))
+                        }
+                        _ => Err("No dataset open".to_string()),
+                    };
+                    self.send_resp(WorkerResponse::ExportDone {
+                        kind: "PARQUET",
+                        path,
+                        result,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn flush_queries(&mut self, batch: &mut CoalescedBatch) {
+        if let Some((query_id, target, filter, manual_totals)) = batch.latest_summary.take() {
+            let (elapsed_ms, result) = match (self.conn.as_ref(), self.catalog.as_ref()) {
                 (Some(c), Some(cat)) => {
                     match query_dataset_summary(c, cat, &target, &filter, &manual_totals) {
                         Ok(res) => (res.elapsed_ms, Ok(res.stats)),
@@ -415,12 +419,11 @@ fn worker_loop(
                 }
                 _ => (0.0, Err("No DuckDB/Parquet dataset open".to_string())),
             };
-            let _ = resp_tx.send(WorkerResponse::SummaryReady {
+            self.send_resp(WorkerResponse::SummaryReady {
                 query_id,
                 elapsed_ms,
                 result,
             });
-            ctx.request_repaint();
         }
 
         if let Some((
@@ -432,9 +435,9 @@ fn worker_loop(
             sort,
             offset,
             limit,
-        )) = latest_slice
+        )) = batch.latest_slice.take()
         {
-            let msg = match (conn.as_ref(), catalog.as_ref()) {
+            let msg = match (self.conn.as_ref(), self.catalog.as_ref()) {
                 (Some(c), Some(cat)) => match query_dataset_slice(
                     c,
                     cat,
@@ -472,166 +475,307 @@ fn worker_loop(
                     error: Some("No DuckDB/Parquet dataset open".to_string()),
                 },
             };
-            let _ = resp_tx.send(msg);
-            ctx.request_repaint();
+            self.send_resp(msg);
         }
 
-        if let Some((request_id, target, col_id, filter, search)) = latest_distinct {
-            let result = match (conn.as_ref(), catalog.as_ref()) {
+        if let Some((request_id, target, col_id, filter, search)) = batch.latest_distinct.take() {
+            let result = match (self.conn.as_ref(), self.catalog.as_ref()) {
                 (Some(c), Some(cat)) => {
                     query_distinct_values(c, cat, &target, &col_id, &filter, &search, 200)
                         .map_err(|e| format!("{e:#}"))
                 }
                 _ => Err("No dataset open".to_string()),
             };
-            let _ = resp_tx.send(WorkerResponse::DistinctReady {
+            self.send_resp(WorkerResponse::DistinctReady {
                 request_id,
                 col_id,
                 result,
             });
-            ctx.request_repaint();
         }
 
-        if let Some((query_id, target, range, filter, sort)) = latest_range_stats {
-            let result = match (conn.as_ref(), catalog.as_ref()) {
+        if let Some((query_id, target, range, filter, sort)) = batch.latest_range_stats.take() {
+            let result = match (self.conn.as_ref(), self.catalog.as_ref()) {
                 (Some(c), Some(cat)) => {
                     query_range_stats(c, cat, &target, &filter, sort.as_ref(), range)
                         .map_err(|e| format!("{e:#}"))
                 }
                 _ => Err("No dataset open".to_string()),
             };
-            let _ = resp_tx.send(WorkerResponse::RangeStatsReady {
+            self.send_resp(WorkerResponse::RangeStatsReady {
                 query_id,
                 range,
                 result,
             });
-            ctx.request_repaint();
         }
 
-        if let Some((request_id, target, excel_row, col, raw_value, cell_types)) = latest_inspector
+        if let Some((request_id, target, excel_row, col, raw_value, cell_types)) =
+            batch.latest_inspector.take()
         {
-            let result = match (conn.as_ref(), catalog.as_ref()) {
+            let result = match (self.conn.as_ref(), self.catalog.as_ref()) {
                 (Some(c), Some(cat)) => {
                     query_cell_inspector(c, cat, &target, excel_row, &col, raw_value, &cell_types)
                         .map_err(|e| format!("{e:#}"))
                 }
                 _ => Err("No dataset open".to_string()),
             };
-            let _ = resp_tx.send(WorkerResponse::CellInspectorReady { request_id, result });
-            ctx.request_repaint();
+            self.send_resp(WorkerResponse::CellInspectorReady { request_id, result });
         }
 
-        if let Some((request_id, sql)) = latest_sql {
-            let result = match conn.as_ref() {
+        if let Some((request_id, sql)) = batch.latest_sql.take() {
+            let result = match self.conn.as_ref() {
                 Some(c) => run_readonly_sql_analysis(c, &sql, 1000).map_err(|e| format!("{e:#}")),
                 None => Err("No dataset open".to_string()),
             };
-            let _ = resp_tx.send(WorkerResponse::SqlAnalysisReady { request_id, result });
-            ctx.request_repaint();
+            self.send_resp(WorkerResponse::SqlAnalysisReady { request_id, result });
+        }
+    }
+}
+
+fn worker_loop(
+    req_rx: Receiver<WorkerRequest>,
+    resp_tx: Sender<WorkerResponse>,
+    ctx: egui::Context,
+) {
+    let mut state = WorkerState {
+        conn: None,
+        catalog: None,
+        opened_path: None,
+        resp_tx,
+        ctx,
+    };
+
+    while let Ok(first) = req_rx.recv() {
+        let mut pending = vec![first];
+        while let Ok(more) = req_rx.try_recv() {
+            pending.push(more);
         }
 
-        for exp in exports {
-            match exp {
-                WorkerRequest::ExportCsv {
+        let mut batch = CoalescedBatch::default();
+        let mut pending_open: Option<PathBuf> = None;
+        let mut iter = pending.into_iter();
+
+        while let Some(req) = iter.next() {
+            match req {
+                WorkerRequest::Shutdown => {
+                    state.close_db();
+                    for rem in iter {
+                        if let WorkerRequest::CloseDbAndAck(ack) = rem {
+                            let _ = ack.send(());
+                        }
+                    }
+                    return;
+                }
+                WorkerRequest::CloseDb => {
+                    if batch.has_side_effects() {
+                        if let Some(p) = pending_open.take() {
+                            state.open_db(p);
+                        }
+                        state.flush_side_effects(&mut batch);
+                    }
+                    batch.clear_queries();
+                    pending_open = None;
+                    state.close_db();
+                }
+                WorkerRequest::CloseDbAndAck(ack) => {
+                    if batch.has_side_effects() {
+                        if let Some(p) = pending_open.take() {
+                            state.open_db(p);
+                        }
+                        state.flush_side_effects(&mut batch);
+                    }
+                    batch.clear_queries();
+                    pending_open = None;
+                    state.close_db();
+                    let _ = ack.send(());
+                }
+                WorkerRequest::OpenDb(p) => {
+                    batch.clear_queries();
+                    if batch.has_side_effects() {
+                        if let Some(prev) = pending_open.take() {
+                            state.open_db(prev);
+                        }
+                        state.flush_side_effects(&mut batch);
+                    }
+                    pending_open = Some(p);
+                }
+                WorkerRequest::QuerySummary {
+                    query_id,
                     target,
                     filter,
-                    sort,
-                    path,
+                    manual_totals,
                 } => {
-                    let result = match (conn.as_ref(), catalog.as_ref()) {
-                        (Some(c), Some(cat)) => {
-                            export_dataset_csv(c, cat, &target, &filter, sort.as_ref(), &path)
-                                .map(|rows| {
-                                    let size = std::fs::metadata(&path)
-                                        .map(|m| format!(" ({})", format_file_size(m.len())))
-                                        .unwrap_or_default();
-                                    format!(
-                                        "Saved to device{size}: {} rows -> {}",
-                                        format_count(rows as i64),
-                                        path.display()
-                                    )
-                                })
-                                .map_err(|e| format!("{e:#}"))
-                        }
-                        _ => Err("No dataset open".to_string()),
-                    };
-                    let _ = resp_tx.send(WorkerResponse::ExportDone {
-                        kind: "CSV",
-                        path,
-                        result,
-                    });
-                    ctx.request_repaint();
+                    batch.latest_summary = Some((query_id, target, filter, manual_totals));
                 }
-                WorkerRequest::ExportXlsx {
+                WorkerRequest::QuerySlice {
+                    query_id,
                     target,
+                    col_slice_start,
+                    col_slice_count,
                     filter,
                     sort,
-                    path,
+                    offset,
+                    limit,
                 } => {
-                    let result = match (conn.as_ref(), catalog.as_ref()) {
-                        (Some(c), Some(cat)) => {
-                            export_dataset_xlsx(c, cat, &target, &filter, sort.as_ref(), &path)
-                                .map(|(rows, truncated)| {
-                                    let size = std::fs::metadata(&path)
-                                        .map(|m| format!(" ({})", format_file_size(m.len())))
-                                        .unwrap_or_default();
-                                    if truncated {
-                                        format!(
-                                            "Saved to device{size}: {} rows (Excel 1,048,575-row limit) -> {}",
-                                            format_count(rows as i64),
-                                            path.display()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Saved to device{size}: {} rows -> {}",
-                                            format_count(rows as i64),
-                                            path.display()
-                                        )
-                                    }
-                                })
-                                .map_err(|e| format!("{e:#}"))
-                        }
-                        _ => Err("No dataset open".to_string()),
-                    };
-                    let _ = resp_tx.send(WorkerResponse::ExportDone {
-                        kind: "XLSX",
-                        path,
-                        result,
-                    });
-                    ctx.request_repaint();
+                    batch.latest_slice = Some((
+                        query_id,
+                        target,
+                        col_slice_start,
+                        col_slice_count,
+                        filter,
+                        sort,
+                        offset,
+                        limit,
+                    ));
                 }
-                WorkerRequest::ExportParquet {
+                WorkerRequest::QueryDistinct {
+                    request_id,
                     target,
+                    col_id,
+                    filter,
+                    search,
+                } => {
+                    batch.latest_distinct = Some((request_id, target, col_id, filter, search));
+                }
+                WorkerRequest::QueryRangeStats {
+                    query_id,
+                    target,
+                    range,
                     filter,
                     sort,
-                    path,
                 } => {
-                    let result = match (conn.as_ref(), catalog.as_ref()) {
-                        (Some(c), Some(cat)) => {
-                            export_dataset_parquet(c, cat, &target, &filter, sort.as_ref(), &path)
-                                .map(|rows| {
-                                    let size = std::fs::metadata(&path)
-                                        .map(|m| format!(" ({})", format_file_size(m.len())))
-                                        .unwrap_or_default();
-                                    format!(
-                                        "Saved Parquet{size}: {} rows -> {}",
-                                        format_count(rows as i64),
-                                        path.display()
-                                    )
-                                })
-                                .map_err(|e| format!("{e:#}"))
-                        }
-                        _ => Err("No dataset open".to_string()),
-                    };
-                    let _ = resp_tx.send(WorkerResponse::ExportDone {
-                        kind: "PARQUET",
-                        path,
-                        result,
-                    });
-                    ctx.request_repaint();
+                    batch.latest_range_stats = Some((query_id, target, range, filter, sort));
                 }
-                _ => {}
+                WorkerRequest::QueryCellInspector {
+                    request_id,
+                    target,
+                    excel_row,
+                    col,
+                    raw_value,
+                    cell_types,
+                } => {
+                    batch.latest_inspector =
+                        Some((request_id, target, excel_row, col, raw_value, cell_types));
+                }
+                WorkerRequest::RunSqlAnalysis { request_id, sql } => {
+                    batch.latest_sql = Some((request_id, sql));
+                }
+                WorkerRequest::UpdateOptionalGlRoles { sheet_id, roles } => {
+                    batch.role_updates.push((sheet_id, roles));
+                }
+                exp @ (WorkerRequest::ExportCsv { .. }
+                | WorkerRequest::ExportXlsx { .. }
+                | WorkerRequest::ExportParquet { .. }) => batch.exports.push(exp),
             }
         }
+
+        if let Some(path) = pending_open.take() {
+            state.open_db(path);
+        }
+
+        // Execute role updates before queries so updated catalog/views are visible to queries,
+        // and execute exports after queries.
+        let mut role_batch = CoalescedBatch {
+            role_updates: std::mem::take(&mut batch.role_updates),
+            ..Default::default()
+        };
+        state.flush_side_effects(&mut role_batch);
+        state.flush_queries(&mut batch);
+        state.flush_side_effects(&mut batch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn create_temp_duckdb(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "rustd_worker_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.duckdb");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE t1 (id INTEGER, name VARCHAR); INSERT INTO t1 VALUES (1, 'a');")
+            .unwrap();
+        drop(conn);
+        (dir, db)
+    }
+
+    #[test]
+    fn close_db_and_ack_releases_file_lock_and_discards_stale_queries() {
+        let (dir, db) = create_temp_duckdb("close_ack");
+        let worker = DbWorker::spawn(egui::Context::default());
+        worker.send(WorkerRequest::OpenDb(db.clone()));
+
+        // Wait for DbOpened
+        let opened = loop {
+            if let Some(resp) = worker.try_recv() {
+                break resp;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(opened, WorkerResponse::DbOpened { result: Ok(_), .. }));
+
+        // Queue a stale query followed by CloseDbAndAck in the same batch
+        let (ack_tx, ack_rx) = mpsc::channel();
+        worker.send(WorkerRequest::RunSqlAnalysis {
+            request_id: 99,
+            sql: "SELECT * FROM t1".to_string(),
+        });
+        worker.send(WorkerRequest::CloseDbAndAck(ack_tx));
+
+        ack_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("CloseDbAndAck must ack");
+
+        // Stale RunSqlAnalysis before CloseDbAndAck should have been discarded
+        assert!(worker.try_recv().is_none());
+
+        // On Windows DuckDB exclusively locks the file; reopening here proves conn was dropped
+        let exclusive = Connection::open(&db);
+        assert!(exclusive.is_ok(), "DB file should be unlocked after CloseDbAndAck");
+        drop(exclusive);
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_then_close_and_ack_in_same_batch_keeps_db_closed() {
+        let (dir, db) = create_temp_duckdb("open_then_close");
+        let worker = DbWorker::spawn(egui::Context::default());
+
+        let (ack_tx, ack_rx) = mpsc::channel();
+        worker.send(WorkerRequest::OpenDb(db.clone()));
+        worker.send(WorkerRequest::CloseDbAndAck(ack_tx));
+
+        ack_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("CloseDbAndAck must ack");
+        assert!(worker.try_recv().is_none());
+
+        // Subsequent query must report no dataset open
+        worker.send(WorkerRequest::RunSqlAnalysis {
+            request_id: 1,
+            sql: "SELECT 1".to_string(),
+        });
+        let resp = loop {
+            if let Some(r) = worker.try_recv() {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        match resp {
+            WorkerResponse::SqlAnalysisReady { result: Err(e), .. } => {
+                assert!(e.contains("No dataset open"));
+            }
+            other => panic!("Unexpected response: {other:?}"),
+        }
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

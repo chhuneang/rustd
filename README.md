@@ -1,6 +1,6 @@
-# rustd
+# rustd v4.1
 
-**rustd** is a lossless, high-performance desktop Excel data viewer and financial audit analysis workbench built in Rust with **DuckDB**, **Apache Parquet**, streaming OOXML parsing, and an interactive **egui/eframe** mini-Excel grid.
+**rustd v4.1** is a lossless, high-performance desktop Excel data viewer and financial audit analysis workbench built in Rust with **DuckDB**, **Apache Parquet**, streaming OOXML parsing, and an interactive **egui/eframe** mini-Excel grid.
 
 Designed for external/internal financial statement audits and massive General Ledger (`100M+` rows across hundreds of heterogeneous worksheets) analysis without requiring predefined column schemas or risking silent data modification.
 
@@ -34,12 +34,12 @@ Designed for external/internal financial statement audits and massive General Le
 
 ### 2D Virtualized Mini-Excel Grid & Audit Analysis (Tab 2)
 - Fetches **only the visible row window and visible column slice** dynamically from DuckDB (`LIMIT/OFFSET` + projected `col_XXXX` slice)—handles tens/hundreds of millions of rows without loading datasets into RAM.
-- Exact original headers in original order, Excel row numbers (`_excel_row`), column resizing, server-side sorting, multi-column search, Excel-style per-column value/range/type filters, rectangular cell drag selection (`Count` & `Sum`), and unrounded **`Ctrl+C`** TSV copy.
-- **Manual `+ Sum Column` & `Net (A - B)` Pickers:** Select any column(s) to compute live filtered `SUM(<Header>)` totals or `Col A - Col B` net differences, with click-to-copy full precision, amber warning tooltips when non-empty non-numeric text cells are skipped, and automatic carry-over when switching to worksheets or `Combined` views that share matching headers.
-- **`Clean Numbers` Display Toggle (Off by Default):** Visually hides Excel IEEE-754 float noise (e.g. `34.98999999999999` -> `34.99`) on `Number` cells in the grid while keeping DuckDB storage, Cell Inspector, `Ctrl+C`, and CSV/XLSX/Parquet exports 100% raw and lossless.
+- Exact original headers in original order, Excel row numbers (`_excel_row`), column resizing, server-side sorting, multi-column search, literal wildcard escaping (`%`, `_`, `\`) in search/filters, Excel-style per-column value/range/type filters, rectangular cell drag selection (`Count` & `Sum`), and unrounded **`Ctrl+C`** TSV copy.
+- **Manual `+ Sum Column` & `Net (A - B)` Pickers:** Select any column(s) to compute live filtered `SUM(<Header>)` totals or `Col A - Col B` net differences (safely filtering out non-finite `NaN`/`Infinity` strings), with click-to-copy full precision, amber warning tooltips when non-empty non-numeric text cells are skipped, and automatic carry-over when switching to worksheets or `Combined` views that share matching headers.
+- **`Clean Numbers` Display Toggle (Off by Default):** Visually hides Excel IEEE-754 float noise (e.g. `34.98999999999999` -> `34.99`) on `Number` cells in the grid while preserving very small values, large integers, DuckDB storage, Cell Inspector, `Ctrl+C`, and CSV/XLSX/Parquet exports 100% raw and lossless.
 - **`Dataset Explorer` Search & `Fail (N)` Filter:** Search worksheets by name or toggle straight to failed sheets.
 - **Formula & Cell Inspector Bar:** Displays Excel coordinate, internal ID, original header, cell data type (`Text`, `Number`, `Date/Time`, `Boolean`, `Excel Error`), stored formula expression (`shared_master`, `shared_ref`, `normal`), and dominant Excel number format.
-- **Read-Only SQL Analysis Drawer:** Run safe `SELECT` / `WITH` / `EXPLAIN` queries directly over any sheet or combined view (mutations rejected).
+- **Read-Only SQL Analysis Drawer:** Run safe `SELECT` / `WITH` / `EXPLAIN` queries (including `REPLACE(...)` string expressions and quoted column identifiers) directly over any sheet or combined view while blocking mutating SQL statements and `PRAGMA` assignments.
 - **Optional GL Role Views (`GL Roles (Opt)`):** Optionally tag columns (`Debit`, `Credit`, `Posting Date`, etc.) to power derived GL SQL views (`v_gl_analysis_sheet_*`) without altering raw tables.
 - **Export:** Stream filtered/sorted views to **CSV**, **XLSX**, or **ZSTD Parquet**.
 
@@ -63,7 +63,7 @@ Download the standalone `rustd.exe` from [GitHub Releases](https://github.com/ch
 ```powershell
 irm https://raw.githubusercontent.com/chhuneang/rustd/main/install.ps1 | iex
 ```
-Maintainers: push a version tag (e.g. `git tag v0.1.0; git push origin v0.1.0`) or run the **Release Windows Binary** workflow via `workflow_dispatch` to populate `releases/latest` for `install.ps1`.
+Maintainers: push a version tag (e.g. `git tag v4.1.0; git push origin v4.1.0`) or run the **Release Windows Binary** workflow via `workflow_dispatch` to populate `releases/latest` for `install.ps1`.
 
 ### Option 2: Fast Build from Source (~1 minute, Uses Prebuilt `duckdb.dll`)
 Prerequisites:
@@ -88,10 +88,14 @@ cargo build --release --features bundled
 
 ### CLI Automation Modes
 ```powershell
+# Show CLI usage or version
+.\target\release\rustd.exe --help
+.\target\release\rustd.exe --version
+
 # 1. Generate synthetic multi-schema GL workbooks (no confidential data)
 .\target\release\rustd.exe --generate-sample .\sample_xlsx 500
 
-# 2. Run headless lossless import into a single DuckDB database
+# 2. Run headless lossless import into a single DuckDB database (exits non-zero if any sheet fails)
 .\target\release\rustd.exe --import .\sample_xlsx .\audit_dataset.duckdb
 
 # 3. Run headless import into Sharded ZSTD Parquet + DuckDB catalog (recommended for 100M+ rows)

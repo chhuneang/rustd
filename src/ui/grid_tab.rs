@@ -14,8 +14,9 @@ use crate::grid_selection::{
     SelectionStats,
 };
 use crate::schema::{
-    format_clean_excel_number, format_count, format_money, format_raw_f64, ActiveDatasetTarget,
-    CanonicalCol, CellInspectorInfo, ColumnKind, DatasetCatalog, DynamicColumn, GridRow,
+    format_clean_excel_number, format_count, format_money, format_raw_f64, sanitize_tsv_cell,
+    ActiveDatasetTarget, CanonicalCol, CellInspectorInfo, ColumnKind, DatasetCatalog,
+    DynamicColumn, GridRow,
 };
 use crate::theme::{
     self, ACCENT, BG_APP, BG_ELEVATED, BG_ROW_HOVER, BG_ROW_STRIPE, BG_SURFACE, BORDER, DANGER,
@@ -110,9 +111,11 @@ pub struct GridTabState {
     pub selection: GridSelection,
     pub copied_range: Option<CellRange>,
     pub pending_scroll_to: Option<(usize, Option<Align>)>,
+    pub pending_hscroll_col: Option<usize>,
     pub pending_vscroll_offset: Option<f32>,
     pub pending_hscroll_offset: Option<f32>,
     last_autoscroll: Instant,
+    last_h_autoscroll: Instant,
 
     remote_range_stats: Option<(u64, CellRange, SelectionStats)>,
     in_flight_range_stats: Option<(u64, CellRange)>,
@@ -126,6 +129,7 @@ pub struct GridTabState {
 
     // SQL Analysis Drawer state
     pub sql_input: String,
+    last_auto_sql: Option<String>,
     pub sql_req_seq: u64,
     pub sql_running: bool,
     pub sql_result: Option<Result<SqlAnalysisResult, String>>,
@@ -133,6 +137,7 @@ pub struct GridTabState {
     // Optional GL Roles draft map per internal_id
     pub gl_role_draft: HashMap<String, Option<CanonicalCol>>,
 
+    pub query_error: Option<String>,
     pub export_status: Option<(String, Option<PathBuf>)>,
     pub copy_flash: Option<(String, Instant)>,
 }
@@ -180,9 +185,11 @@ impl Default for GridTabState {
             selection: GridSelection::default(),
             copied_range: None,
             pending_scroll_to: None,
+            pending_hscroll_col: None,
             pending_vscroll_offset: None,
             pending_hscroll_offset: None,
             last_autoscroll: Instant::now(),
+            last_h_autoscroll: Instant::now(),
             remote_range_stats: None,
             in_flight_range_stats: None,
             popover: None,
@@ -191,10 +198,12 @@ impl Default for GridTabState {
             last_inspected_coord: None,
             cell_inspector: None,
             sql_input: String::new(),
+            last_auto_sql: None,
             sql_req_seq: 1,
             sql_running: false,
             sql_result: None,
             gl_role_draft: HashMap::new(),
+            query_error: None,
             export_status: None,
             copy_flash: None,
         }
@@ -202,6 +211,20 @@ impl Default for GridTabState {
 }
 
 impl GridTabState {
+    fn invalidate_in_flight_queries(&mut self) {
+        self.query_id = self.query_id.wrapping_add(1);
+        self.summary_query_id = self.summary_query_id.wrapping_add(1);
+        self.distinct_req_seq = self.distinct_req_seq.wrapping_add(1);
+        self.inspector_req_seq = self.inspector_req_seq.wrapping_add(1);
+        self.sql_req_seq = self.sql_req_seq.wrapping_add(1);
+        self.summary_loading = false;
+        self.sql_running = false;
+        self.summary = SummaryStats::default();
+        self.filter_dirty_since = None;
+        self.last_query_ms = 0.0;
+        self.query_error = None;
+    }
+
     pub fn open_db(&mut self, worker: &DbWorker, path: PathBuf) {
         self.db_path = Some(path.clone());
         self.db_ready = false;
@@ -210,7 +233,9 @@ impl GridTabState {
         self.popover = None;
         self.cell_inspector = None;
         self.last_inspected_coord = None;
+        self.sql_result = None;
         self.status_msg = format!("Opening {}...", path.display());
+        self.invalidate_in_flight_queries();
         self.clear_cache_and_selection();
         worker.send(WorkerRequest::OpenDb(path));
     }
@@ -221,6 +246,7 @@ impl GridTabState {
         self.active_target = None;
         self.popover = None;
         self.cell_inspector = None;
+        self.invalidate_in_flight_queries();
         self.clear_cache_and_selection();
         worker.send(WorkerRequest::CloseDb);
     }
@@ -231,6 +257,7 @@ impl GridTabState {
         self.active_target = None;
         self.popover = None;
         self.cell_inspector = None;
+        self.invalidate_in_flight_queries();
         self.clear_cache_and_selection();
         worker.send(WorkerRequest::CloseDbAndAck(ack));
     }
@@ -270,6 +297,7 @@ impl GridTabState {
                 self.db_ready = false;
                 self.catalog = None;
                 self.active_target = None;
+                self.invalidate_in_flight_queries();
                 self.status_msg = err;
             }
         }
@@ -328,12 +356,20 @@ impl GridTabState {
         self.show_net_picker = false;
         self.net_draft_a = None;
         self.net_draft_b = None;
+        self.pending_vscroll_offset = Some(0.0);
+        self.pending_hscroll_offset = Some(0.0);
+        self.pending_scroll_to = None;
+        self.pending_hscroll_col = None;
 
-        if self.sql_input.trim().is_empty() || self.sql_input.contains("FROM \"") {
+        if self.sql_input.trim().is_empty()
+            || self.last_auto_sql.as_deref() == Some(self.sql_input.as_str())
+        {
             let rel_name = self
                 .active_relation_name()
                 .unwrap_or_else(|| "v_sheet_000001".to_string());
-            self.sql_input = format!("SELECT * FROM \"{rel_name}\" LIMIT 100");
+            let default_sql = format!("SELECT * FROM \"{rel_name}\" LIMIT 100");
+            self.sql_input = default_sql.clone();
+            self.last_auto_sql = Some(default_sql);
         }
         self.trigger_requery(worker);
     }
@@ -434,8 +470,14 @@ impl GridTabState {
         self.summary_loading = false;
         self.last_query_ms = elapsed_ms;
         match result {
-            Ok(stats) => self.summary = stats,
-            Err(err) => self.status_msg = format!("Query error: {err}"),
+            Ok(stats) => {
+                self.summary = stats;
+                self.query_error = None;
+            }
+            Err(err) => {
+                self.status_msg = format!("Query error: {err}");
+                self.query_error = Some(format!("Summary query failed: {err}"));
+            }
         }
     }
 
@@ -455,10 +497,15 @@ impl GridTabState {
         self.last_query_ms = elapsed_ms;
         if let Some(err) = error {
             self.status_msg = format!("Slice error: {err}");
+            self.query_error = Some(format!("Slice query failed: {err}"));
             return;
         }
+        self.query_error = None;
         self.cache_offset = offset;
         self.col_slice_start = col_slice_start;
+        if let Some(first) = rows.first() {
+            self.col_slice_count = first.values.len();
+        }
         self.cached_rows = rows;
     }
 
@@ -575,6 +622,7 @@ impl GridTabState {
         }
         self.summary_query_id = self.summary_query_id.wrapping_add(1);
         self.summary_loading = true;
+        self.query_error = None;
         worker.send(WorkerRequest::QuerySummary {
             query_id: self.summary_query_id,
             target,
@@ -594,6 +642,7 @@ impl GridTabState {
         self.summary_query_id = self.summary_query_id.wrapping_add(1);
         self.filter_dirty_since = None;
         self.summary_loading = true;
+        self.query_error = None;
         self.page_offset = 0;
         self.clear_cache_and_selection();
 
@@ -708,7 +757,7 @@ impl GridTabState {
                 self.render_cell_inspector_bar(ui);
                 ui.add_space(4.0);
 
-                if self.popover.is_none() && !self.show_sql_drawer {
+                if self.popover.is_none() {
                     self.handle_keyboard_shortcuts(ctx, &cols);
                 }
                 self.render_virtual_grid(ui, ctx, worker, &cols);
@@ -759,15 +808,10 @@ impl GridTabState {
             .iter()
             .filter(|s| s.validation_status == "FAIL")
             .count();
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.explorer_search)
-                    .hint_text("Filter sheets...")
-                    .desired_width(if failed_cnt > 0 { 115.0 } else { 185.0 }),
-            );
-            if !self.explorer_search.is_empty() && ui.small_button("×").clicked() {
-                self.explorer_search.clear();
-            }
+        if failed_cnt == 0 {
+            self.explorer_failed_only = false;
+        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if failed_cnt > 0 {
                 let chip = egui::Button::new(
                     RichText::new(format!("Fail ({failed_cnt})"))
@@ -787,9 +831,16 @@ impl GridTabState {
                 if ui.add(chip).clicked() {
                     self.explorer_failed_only = !self.explorer_failed_only;
                 }
-            } else {
-                self.explorer_failed_only = false;
             }
+            if !self.explorer_search.is_empty() && ui.small_button("×").clicked() {
+                self.explorer_search.clear();
+            }
+            let search_w = ui.available_width().max(60.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.explorer_search)
+                    .hint_text("Filter sheets...")
+                    .desired_width(search_w),
+            );
         });
         ui.add_space(4.0);
 
@@ -813,6 +864,7 @@ impl GridTabState {
             .id_salt("explorer_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 let hdr_txt = if filtered_sheets.len() == cat.sheets.len() {
                     format!("Worksheets ({})", cat.sheets.len())
                 } else {
@@ -1173,7 +1225,9 @@ impl GridTabState {
             }
 
             if let Some((ref col_a, ref col_b)) = self.manual_net_pair {
-                let net_stat = self.summary.net_total.as_ref();
+                let net_stat = self.summary.net_total.as_ref().filter(|ns| {
+                    ns.col_a == col_a.internal_id && ns.col_b == col_b.internal_id
+                });
                 let (val_str, raw_str, val_col, val_tip, warn_tip) = if let Some(ns) = net_stat {
                     let raw = format_raw_f64(ns.net);
                     let bal = ns.net.abs() < 0.005;
@@ -1311,34 +1365,39 @@ impl GridTabState {
                     });
                     ui.add_space(4.0);
                     let q = self.sum_picker_search.trim().to_ascii_lowercase();
-                    ui.horizontal_wrapped(|ui| {
-                        for c in cols {
-                            if !q.is_empty()
-                                && !c.display_header.to_ascii_lowercase().contains(&q)
-                                && !c.excel_letter.to_ascii_lowercase().contains(&q)
-                            {
-                                continue;
-                            }
-                            let mut checked = self
-                                .manual_sum_cols
-                                .iter()
-                                .any(|r| r.internal_id == c.internal_id);
-                            let lbl = if c.is_duplicate_header {
-                                format!("{} ({})", c.display_header, c.excel_letter)
-                            } else {
-                                format!("{} [{}]", c.display_header, c.excel_letter)
-                            };
-                            if ui.checkbox(&mut checked, lbl).changed() {
-                                if checked {
-                                    self.manual_sum_cols.push(ManualColRef::from_col(c));
-                                } else {
-                                    self.manual_sum_cols
-                                        .retain(|r| r.internal_id != c.internal_id);
+                    egui::ScrollArea::vertical()
+                        .id_salt("sum_picker_scroll")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for c in cols {
+                                    if !q.is_empty()
+                                        && !c.display_header.to_ascii_lowercase().contains(&q)
+                                        && !c.excel_letter.to_ascii_lowercase().contains(&q)
+                                    {
+                                        continue;
+                                    }
+                                    let mut checked = self
+                                        .manual_sum_cols
+                                        .iter()
+                                        .any(|r| r.internal_id == c.internal_id);
+                                    let lbl = if c.is_duplicate_header {
+                                        format!("{} ({})", c.display_header, c.excel_letter)
+                                    } else {
+                                        format!("{} [{}]", c.display_header, c.excel_letter)
+                                    };
+                                    if ui.checkbox(&mut checked, lbl).changed() {
+                                        if checked {
+                                            self.manual_sum_cols.push(ManualColRef::from_col(c));
+                                        } else {
+                                            self.manual_sum_cols
+                                                .retain(|r| r.internal_id != c.internal_id);
+                                        }
+                                        totals_changed = true;
+                                    }
                                 }
-                                totals_changed = true;
-                            }
-                        }
-                    });
+                            });
+                        });
                 });
         }
 
@@ -1439,6 +1498,7 @@ impl GridTabState {
             self.trigger_summary_only(worker);
         }
 
+        let mut dismiss_export = false;
         if let Some((msg, path_opt)) = &self.export_status {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
@@ -1447,8 +1507,28 @@ impl GridTabState {
                 } else {
                     TEXT_MUTED
                 };
-                ui.label(RichText::new(msg).color(col).size(12.0));
+                ui.add(egui::Label::new(RichText::new(msg).color(col).size(12.0)).truncate());
+                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                    dismiss_export = true;
+                }
             });
+        }
+        if dismiss_export {
+            self.export_status = None;
+        }
+
+        let mut dismiss_qerr = false;
+        if let Some(err) = &self.query_error {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(err).color(DANGER).size(12.0)).truncate());
+                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                    dismiss_qerr = true;
+                }
+            });
+        }
+        if dismiss_qerr {
+            self.query_error = None;
         }
     }
 
@@ -1543,7 +1623,7 @@ impl GridTabState {
                 .corner_radius(4)
                 .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.strong("Search Columns:");
                         if ui.small_button("All").clicked() {
                             self.filter.search_columns.clear();
@@ -1551,35 +1631,46 @@ impl GridTabState {
                                 self.filter_dirty_since = Some(Instant::now());
                             }
                         }
-                        for c in cols {
-                            let mut checked = self.filter.search_columns.contains(&c.internal_id);
-                            if ui
-                                .checkbox(
-                                    &mut checked,
-                                    format!("{} ({})", c.display_header, c.excel_letter),
-                                )
-                                .changed()
-                            {
-                                if checked {
-                                    self.filter.search_columns.push(c.internal_id.clone());
-                                } else {
-                                    self.filter.search_columns.retain(|id| id != &c.internal_id);
-                                }
-                                if !self.filter.quick_search.trim().is_empty() {
-                                    self.filter_dirty_since = Some(Instant::now());
-                                }
-                            }
-                        }
                         if ui.small_button("Done").clicked() {
                             self.show_search_cols_popup = false;
                         }
                     });
+                    ui.add_space(3.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("search_cols_scroll")
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for c in cols {
+                                    let mut checked =
+                                        self.filter.search_columns.contains(&c.internal_id);
+                                    if ui
+                                        .checkbox(
+                                            &mut checked,
+                                            format!("{} ({})", c.display_header, c.excel_letter),
+                                        )
+                                        .changed()
+                                    {
+                                        if checked {
+                                            self.filter.search_columns.push(c.internal_id.clone());
+                                        } else {
+                                            self.filter
+                                                .search_columns
+                                                .retain(|id| id != &c.internal_id);
+                                        }
+                                        if !self.filter.quick_search.trim().is_empty() {
+                                            self.filter_dirty_since = Some(Instant::now());
+                                        }
+                                    }
+                                }
+                            });
+                        });
                 });
         }
 
         if let Some(target_idx) = jump_to {
             let total = self.summary.row_count.max(0) as usize;
-            if total > 0 {
+            if total > 0 && !cols.is_empty() {
                 let clamped = target_idx.min(total - 1);
                 if total > PAGE_WINDOW_THRESHOLD {
                     self.page_offset = (clamped / PAGE_SIZE) * PAGE_SIZE;
@@ -1588,10 +1679,16 @@ impl GridTabState {
                 }
                 let local = clamped.saturating_sub(self.page_offset);
                 self.pending_vscroll_offset = Some(local as f32 * ROW_HEIGHT);
+                let col = self
+                    .selection
+                    .anchor
+                    .map(|a| a.col)
+                    .unwrap_or(0)
+                    .min(cols.len() - 1);
                 self.selection.begin_selection(
                     CellCoord {
                         row: clamped,
-                        col: self.selection.anchor.map(|a| a.col).unwrap_or(0),
+                        col,
                     },
                     false,
                 );
@@ -1618,6 +1715,7 @@ impl GridTabState {
             .corner_radius(4)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                 ui.horizontal(|ui| {
                     if let Some(info) = &self.cell_inspector {
                         theme::pill_badge(
@@ -1643,26 +1741,39 @@ impl GridTabState {
                         ui.separator();
                         if let Some(expr) = &info.formula_expr {
                             let kind = info.formula_kind.as_deref().unwrap_or("normal");
-                            ui.label(
-                                RichText::new(format!("fx ({kind}): ={expr}"))
-                                    .color(SUCCESS)
-                                    .monospace()
-                                    .size(12.0),
-                            );
+                            let f_txt = format!("fx ({kind}): ={expr}");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&f_txt)
+                                        .color(SUCCESS)
+                                        .monospace()
+                                        .size(12.0),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&f_txt);
                             ui.separator();
                         }
                         let raw_txt = info.raw_value.as_deref().unwrap_or("[Empty]");
-                        ui.label(
-                            RichText::new(raw_txt.replace(['\r', '\n'], " ↵ "))
-                                .monospace()
-                                .color(TEXT_PRIMARY)
-                                .size(12.0),
-                        );
+                        let flat = raw_txt.replace(['\r', '\n'], " ↵ ");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&flat)
+                                    .monospace()
+                                    .color(TEXT_PRIMARY)
+                                    .size(12.0),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(raw_txt);
                     } else {
-                        ui.label(
-                            RichText::new("Formula & Cell Inspector: Click any cell to inspect exact raw value, cell type, and Excel formula.")
-                                .color(TEXT_MUTED)
-                                .size(11.5),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Formula & Cell Inspector: Click any cell to inspect exact raw value, cell type, and Excel formula.")
+                                    .color(TEXT_MUTED)
+                                    .size(11.5),
+                            )
+                            .truncate(),
                         );
                     }
                 });
@@ -1703,7 +1814,14 @@ impl GridTabState {
                     ui.horizontal(|ui| {
                         for c in cols {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&c.display_header).size(11.0).strong());
+                                ui.set_max_width(130.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&c.display_header).size(11.0).strong(),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&c.display_header);
                                 let cur = self.gl_role_draft.get(&c.internal_id).copied().flatten();
                                 let cur_lbl = cur.map(|r| r.sql_name()).unwrap_or("(none)");
                                 egui::ComboBox::from_id_salt(("grid_gl_role", &c.internal_id))
@@ -1762,12 +1880,23 @@ impl GridTabState {
                 });
             });
             ui.add_space(4.0);
-            ui.add(
+            let sql_resp = ui.add(
                 egui::TextEdit::multiline(&mut self.sql_input)
                     .code_editor()
                     .desired_rows(3)
                     .desired_width(f32::INFINITY),
             );
+            let run_shortcut = sql_resp.has_focus()
+                && !self.sql_running
+                && ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Enter));
+            if run_shortcut {
+                self.sql_req_seq = self.sql_req_seq.wrapping_add(1);
+                self.sql_running = true;
+                worker.send(WorkerRequest::RunSqlAnalysis {
+                    request_id: self.sql_req_seq,
+                    sql: self.sql_input.clone(),
+                });
+            }
 
             let mut copied_sql = false;
             if let Some(res) = &self.sql_result {
@@ -1790,11 +1919,17 @@ impl GridTabState {
                                 .size(11.5),
                             );
                             if ui.small_button("Copy Result TSV").clicked() {
-                                let mut lines = vec![sql_res.columns.join("\t")];
+                                let hdr = sql_res
+                                    .columns
+                                    .iter()
+                                    .map(|h| sanitize_tsv_cell(h))
+                                    .collect::<Vec<_>>()
+                                    .join("\t");
+                                let mut lines = vec![hdr];
                                 for r in &sql_res.rows {
                                     lines.push(
                                         r.iter()
-                                            .map(|v| v.as_deref().unwrap_or(""))
+                                            .map(|v| sanitize_tsv_cell(v.as_deref().unwrap_or("")))
                                             .collect::<Vec<_>>()
                                             .join("\t"),
                                     );
@@ -1869,6 +2004,7 @@ impl GridTabState {
             );
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                 if let Some((_, stats, approx)) = sel_stats {
                     let prefix = if approx { "~" } else { "" };
                     if stats.numeric_count > 0 {
@@ -1935,7 +2071,13 @@ impl GridTabState {
         let total_rows = self.summary.row_count.max(0) as usize;
         let total_cols = cols.len();
 
-        let (copy_pressed, esc_pressed, shift, arrow) = ctx.input(|i| {
+        #[derive(Clone, Copy)]
+        enum NavCmd {
+            MoveBy(isize, isize),
+            MoveTo(usize, usize),
+        }
+
+        let (copy_pressed, esc_pressed, shift, nav_cmd) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let mut ev_copy = false;
             for ev in &i.events {
@@ -1946,39 +2088,77 @@ impl GridTabState {
             let copy = ev_copy || (ctrl && i.key_pressed(egui::Key::C));
             let esc = i.key_pressed(egui::Key::Escape);
             let shift = i.modifiers.shift;
-            let arrow = if i.key_pressed(egui::Key::ArrowUp) {
-                Some((-1, 0))
+            let cur_row = self
+                .selection
+                .active
+                .or(self.selection.anchor)
+                .map(|c| c.row)
+                .unwrap_or(0);
+            let nav = if i.key_pressed(egui::Key::ArrowUp) {
+                Some(NavCmd::MoveBy(-1, 0))
             } else if i.key_pressed(egui::Key::ArrowDown) {
-                Some((1, 0))
+                Some(NavCmd::MoveBy(1, 0))
             } else if i.key_pressed(egui::Key::ArrowLeft) {
-                Some((0, -1))
+                Some(NavCmd::MoveBy(0, -1))
             } else if i.key_pressed(egui::Key::ArrowRight) {
-                Some((0, 1))
+                Some(NavCmd::MoveBy(0, 1))
             } else if i.key_pressed(egui::Key::PageUp) {
-                Some((-20, 0))
+                Some(NavCmd::MoveBy(-20, 0))
             } else if i.key_pressed(egui::Key::PageDown) {
-                Some((20, 0))
+                Some(NavCmd::MoveBy(20, 0))
+            } else if i.key_pressed(egui::Key::Home) {
+                let target_r = if ctrl { 0 } else { cur_row };
+                Some(NavCmd::MoveTo(target_r, 0))
+            } else if i.key_pressed(egui::Key::End) {
+                let target_r = if ctrl {
+                    total_rows.saturating_sub(1)
+                } else {
+                    cur_row
+                };
+                Some(NavCmd::MoveTo(target_r, total_cols.saturating_sub(1)))
             } else {
                 None
             };
-            (copy, esc, shift, arrow)
+            (copy, esc, shift, nav)
         });
 
         if copy_pressed && self.selection.range().is_some() {
             self.copy_selection_tsv(ctx);
         } else if esc_pressed {
-            self.selection.clear();
-            self.copied_range = None;
-        } else if let Some((dr, dc)) = arrow {
-            self.selection
-                .move_by(dr, dc, total_rows, total_cols, shift);
-            if dr != 0 {
-                if let Some(active) = self.selection.active {
+            if self.show_sum_picker || self.show_net_picker || self.show_search_cols_popup {
+                self.show_sum_picker = false;
+                self.show_net_picker = false;
+                self.show_search_cols_popup = false;
+            } else {
+                self.selection.clear();
+                self.copied_range = None;
+            }
+        } else if let Some(cmd) = nav_cmd {
+            let prev = self.selection.active.or(self.selection.anchor);
+            match cmd {
+                NavCmd::MoveBy(dr, dc) => {
+                    self.selection
+                        .move_by(dr, dc, total_rows, total_cols, shift);
+                }
+                NavCmd::MoveTo(r, c) => {
+                    self.selection.move_to(r, c, total_rows, total_cols, shift);
+                }
+            }
+            if let Some(active) = self.selection.active {
+                let row_changed = prev.is_none_or(|p| p.row != active.row)
+                    || matches!(cmd, NavCmd::MoveBy(dr, _) if dr != 0);
+                let col_changed = prev.is_none_or(|p| p.col != active.col)
+                    || matches!(cmd, NavCmd::MoveBy(_, dc) if dc != 0)
+                    || matches!(cmd, NavCmd::MoveTo(_, _));
+                if row_changed {
                     if total_rows > PAGE_WINDOW_THRESHOLD {
                         self.page_offset = (active.row / PAGE_SIZE) * PAGE_SIZE;
                     }
                     let local_r = active.row.saturating_sub(self.page_offset);
                     self.pending_scroll_to = Some((local_r, None));
+                }
+                if col_changed {
+                    self.pending_hscroll_col = Some(active.col);
                 }
             }
         }
@@ -2044,6 +2224,10 @@ impl GridTabState {
             (total_rows - self.page_offset).min(PAGE_SIZE)
         };
 
+        if self.col_widths.len() != cols.len() {
+            self.col_widths = cols.iter().map(DynamicColumn::default_width).collect();
+        }
+
         let mut col_x_starts = Vec::with_capacity(cols.len() + 1);
         let mut acc_x = ROW_NUM_COL_WIDTH;
         for w in &self.col_widths {
@@ -2056,6 +2240,7 @@ impl GridTabState {
 
         let mut scroll_area = egui::ScrollArea::both()
             .id_salt("virtual_2d_grid")
+            .drag_to_scroll(false)
             .auto_shrink([false, false]);
         if let Some(vy) = self.pending_vscroll_offset.take() {
             scroll_area = scroll_area.vertical_scroll_offset(vy);
@@ -2068,24 +2253,37 @@ impl GridTabState {
         let mut clicked_filter: Option<(usize, Pos2)> = None;
         let mut pending_begin: Option<(CellCoord, bool)> = None;
         let mut pending_extend: Option<CellCoord> = None;
+        let mut pending_row_begin: Option<(usize, bool)> = None;
+        let mut pending_row_extend: Option<usize> = None;
         let mut vis_row_bounds: Option<(usize, usize)> = None;
         let mut vis_col_bounds: Option<(usize, usize)> = None;
+        let mut viewport_size_out = egui::Vec2::ZERO;
+        let mut viewport_min_out = Pos2::ZERO;
 
-        let (primary_pressed, primary_down, primary_released, shift_down, latest_pos, hover_pos) =
-            ctx.input(|i| {
-                (
-                    i.pointer.primary_pressed(),
-                    i.pointer.primary_down(),
-                    i.pointer.primary_released(),
-                    i.modifiers.shift,
-                    i.pointer.latest_pos(),
-                    i.pointer.hover_pos(),
-                )
-            });
+        let (
+            primary_pressed,
+            primary_down,
+            primary_released,
+            shift_down,
+            latest_pos,
+            hover_pos,
+            widget_dragging,
+        ) = ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.modifiers.shift,
+                i.pointer.latest_pos(),
+                i.pointer.hover_pos(),
+                ctx.dragged_id().is_some(),
+            )
+        });
 
         // Handle active column resize drag globally
         if let Some((col_idx, start_x, start_w)) = self.resizing_col {
-            if primary_down {
+            if primary_down && col_idx < self.col_widths.len() {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 if let Some(pos) = latest_pos {
                     self.col_widths[col_idx] = (start_w + (pos.x - start_x)).clamp(52.0, 680.0);
                 }
@@ -2094,405 +2292,596 @@ impl GridTabState {
             }
         }
 
-        let scroll_out = scroll_area.show_viewport(ui, |ui, viewport| {
-            let (full_rect, _) = ui.allocate_exact_size(
-                egui::vec2(total_content_w, total_content_h),
-                egui::Sense::hover(),
-            );
-            let origin = full_rect.min;
-            let painter = ui.painter_at(Rect::from_min_size(
-                origin + viewport.min.to_vec2(),
-                viewport.size(),
-            ));
-
-            // Determine visible row range (in local page coordinates)
-            let body_top_rel = (viewport.min.y - HEADER_HEIGHT).max(0.0);
-            let body_bot_rel = (viewport.max.y - HEADER_HEIGHT).max(0.0);
-            let vis_r_start = (body_top_rel / ROW_HEIGHT).floor() as usize;
-            let vis_r_end = if page_rows == 0 {
-                0
-            } else {
-                ((body_bot_rel / ROW_HEIGHT).ceil() as usize).min(page_rows - 1)
-            };
-
-            // Determine visible column range via binary search on `col_x_starts`
-            let vis_x0 = viewport.min.x;
-            let vis_x1 = viewport.max.x;
-            let vis_c_start = col_x_starts
-                .partition_point(|&x| x <= vis_x0)
-                .saturating_sub(1)
-                .min(cols.len().saturating_sub(1));
-            let vis_c_end = col_x_starts
-                .partition_point(|&x| x < vis_x1)
-                .min(cols.len().saturating_sub(1));
-
-            if page_rows > 0 {
-                vis_row_bounds =
-                    Some((self.page_offset + vis_r_start, self.page_offset + vis_r_end));
-            }
-            if !cols.is_empty() {
-                vis_col_bounds = Some((vis_c_start, vis_c_end));
-            }
-
-            // Handle pending scroll_to from arrow navigation
-            if let Some((local_r, _)) = self.pending_scroll_to.take() {
-                let row_y = local_r as f32 * ROW_HEIGHT;
-                let vis_h = (viewport.height() - HEADER_HEIGHT).max(ROW_HEIGHT);
-                if row_y < body_top_rel {
-                    self.pending_vscroll_offset = Some(row_y);
-                } else if row_y + ROW_HEIGHT > body_top_rel + vis_h {
-                    self.pending_vscroll_offset = Some((row_y + ROW_HEIGHT - vis_h).max(0.0));
-                }
-            }
-
-            // Render visible data rows first (so frozen header paints cleanly on top)
-            let mut sel_union_rect: Option<Rect> = None;
-            let mut copied_union_rect: Option<Rect> = None;
-            let body_clip_rect = Rect::from_min_max(
-                Pos2::new(
-                    origin.x + viewport.min.x,
-                    origin.y + viewport.min.y + HEADER_HEIGHT,
-                ),
-                Pos2::new(origin.x + viewport.max.x, origin.y + viewport.max.y),
-            );
-
-            if page_rows > 0 {
-                for local_r in vis_r_start..=vis_r_end {
-                    let global_r = self.page_offset + local_r;
-                    let y0 = origin.y + HEADER_HEIGHT + (local_r as f32) * ROW_HEIGHT;
-                    let row_rect = Rect::from_min_size(
-                        Pos2::new(origin.x + viewport.min.x, y0),
-                        egui::vec2(viewport.width(), ROW_HEIGHT),
+        let scroll_out = ui
+            .scope(|ui| {
+                // Keep scrollbars in dedicated gutters so dragging them never overlaps grid cells.
+                ui.style_mut().spacing.scroll.floating = false;
+                scroll_area.show_viewport(ui, |ui, viewport| {
+                    viewport_size_out = viewport.size();
+                    viewport_min_out = viewport.min;
+                    let (full_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(total_content_w, total_content_h),
+                        egui::Sense::hover(),
                     );
-                    let row_hovered = hover_pos.is_some_and(|p| {
-                        body_clip_rect.contains(p) && p.y >= y0 && p.y <= y0 + ROW_HEIGHT
-                    });
-                    let row_opt = self.cached_row_at(global_r);
-                    let is_pre_hdr = row_opt.is_some_and(|r| r.row_kind == "pre_header");
-                    let is_hdr_row = row_opt.is_some_and(|r| r.row_kind == "header");
-                    let is_blank_r = row_opt.is_some_and(|r| r.is_blank_row);
+                    let origin = full_rect.min;
+                    let painter = ui.painter_at(Rect::from_min_size(
+                        origin + viewport.min.to_vec2(),
+                        viewport.size(),
+                    ));
 
-                    let base_bg = if row_hovered {
-                        BG_ROW_HOVER
-                    } else if is_hdr_row {
-                        ACCENT.gamma_multiply(0.14)
-                    } else if local_r % 2 == 1 {
-                        BG_ROW_STRIPE
+                    // Determine visible row range (in local page coordinates)
+                    let body_top_rel = viewport.min.y.max(0.0);
+                    let body_bot_rel = (viewport.max.y - HEADER_HEIGHT).max(0.0);
+                    let vis_r_start = if page_rows == 0 {
+                        0
                     } else {
-                        BG_SURFACE
+                        (body_top_rel / ROW_HEIGHT).floor() as usize
                     };
-                    painter.rect_filled(row_rect, 0.0, base_bg);
+                    let vis_r_end = if page_rows == 0 {
+                        0
+                    } else {
+                        ((body_bot_rel / ROW_HEIGHT).ceil() as usize).min(page_rows - 1)
+                    };
+                    let vis_r_start = vis_r_start.min(vis_r_end);
 
-                    // Visible data cells
+                    // Determine visible column range via binary search on `col_x_starts`
+                    let vis_x0 = viewport.min.x + ROW_NUM_COL_WIDTH;
+                    let vis_x1 = viewport.max.x;
+                    let vis_c_start = col_x_starts
+                        .partition_point(|&x| x <= vis_x0)
+                        .saturating_sub(1)
+                        .min(cols.len().saturating_sub(1));
+                    let vis_c_end = col_x_starts
+                        .partition_point(|&x| x < vis_x1)
+                        .saturating_sub(1)
+                        .max(vis_c_start)
+                        .min(cols.len().saturating_sub(1));
+
+                    if page_rows > 0 {
+                        let vis_r_max = ((body_bot_rel - 1.0).max(0.0) / ROW_HEIGHT)
+                            .floor()
+                            .min((page_rows - 1) as f32)
+                            as usize;
+                        vis_row_bounds = Some((
+                            self.page_offset + vis_r_start,
+                            self.page_offset + vis_r_max.max(vis_r_start),
+                        ));
+                    }
+                    if !cols.is_empty() {
+                        vis_col_bounds = Some((vis_c_start, vis_c_end));
+                    }
+
+                    // Handle pending vertical scroll_to from arrow/Page/Home/End navigation
+                    if let Some((local_r, _)) = self.pending_scroll_to.take() {
+                        let row_y = local_r as f32 * ROW_HEIGHT;
+                        let vis_h = (viewport.height() - HEADER_HEIGHT).max(ROW_HEIGHT);
+                        if row_y < body_top_rel {
+                            self.pending_vscroll_offset = Some(row_y);
+                        } else if row_y + ROW_HEIGHT > body_top_rel + vis_h {
+                            self.pending_vscroll_offset =
+                                Some((row_y + ROW_HEIGHT - vis_h).max(0.0));
+                        }
+                    }
+
+                    // Handle pending horizontal scroll from Left/Right/Home/End navigation
+                    if let Some(target_c) = self.pending_hscroll_col.take() {
+                        if target_c < cols.len() {
+                            let col_left = col_x_starts[target_c];
+                            let col_right = col_x_starts[target_c + 1];
+                            if col_left < viewport.min.x + ROW_NUM_COL_WIDTH {
+                                self.pending_hscroll_offset =
+                                    Some((col_left - ROW_NUM_COL_WIDTH).max(0.0));
+                            } else if col_right > viewport.max.x {
+                                self.pending_hscroll_offset = Some(
+                                    (col_right - viewport.width())
+                                        .min(col_left - ROW_NUM_COL_WIDTH)
+                                        .max(0.0),
+                                );
+                            }
+                        }
+                    }
+
+                    // Render visible data rows first (so frozen header paints cleanly on top)
+                    let body_clip_rect = Rect::from_min_max(
+                        Pos2::new(
+                            origin.x + viewport.min.x + ROW_NUM_COL_WIDTH,
+                            origin.y + viewport.min.y + HEADER_HEIGHT,
+                        ),
+                        Pos2::new(origin.x + viewport.max.x, origin.y + viewport.max.y),
+                    );
+                    let row_num_clip_rect = Rect::from_min_max(
+                        Pos2::new(
+                            origin.x + viewport.min.x,
+                            origin.y + viewport.min.y + HEADER_HEIGHT,
+                        ),
+                        Pos2::new(
+                            origin.x + viewport.min.x + ROW_NUM_COL_WIDTH,
+                            origin.y + viewport.max.y,
+                        ),
+                    );
+                    let active_sel_range = self.selection.range();
+
+                    if page_rows > 0 {
+                        for local_r in vis_r_start..=vis_r_end {
+                            let global_r = self.page_offset + local_r;
+                            let y0 = origin.y + HEADER_HEIGHT + (local_r as f32) * ROW_HEIGHT;
+                            let row_rect = Rect::from_min_size(
+                                Pos2::new(origin.x + viewport.min.x, y0),
+                                egui::vec2(viewport.width(), ROW_HEIGHT),
+                            );
+                            let row_hovered = hover_pos.is_some_and(|p| {
+                                body_clip_rect.contains(p) && p.y >= y0 && p.y <= y0 + ROW_HEIGHT
+                            });
+                            let row_opt = self.cached_row_at(global_r);
+                            let is_pre_hdr = row_opt.is_some_and(|r| r.row_kind == "pre_header");
+                            let is_hdr_row = row_opt.is_some_and(|r| r.row_kind == "header");
+                            let is_blank_r = row_opt.is_some_and(|r| r.is_blank_row);
+
+                            let base_bg = if row_hovered {
+                                BG_ROW_HOVER
+                            } else if is_hdr_row {
+                                ACCENT.gamma_multiply(0.14)
+                            } else if local_r % 2 == 1 {
+                                BG_ROW_STRIPE
+                            } else {
+                                BG_SURFACE
+                            };
+                            painter.rect_filled(row_rect, 0.0, base_bg);
+
+                            // Visible data cells
+                            for col_idx in vis_c_start..=vis_c_end {
+                                let x0 = origin.x + col_x_starts[col_idx];
+                                let w = self.col_widths[col_idx];
+                                let cell_rect = Rect::from_min_size(
+                                    Pos2::new(x0, y0),
+                                    egui::vec2(w, ROW_HEIGHT),
+                                );
+                                let coord = CellCoord {
+                                    row: global_r,
+                                    col: col_idx,
+                                };
+                                let in_sel = self.selection.contains(global_r, col_idx);
+                                let is_anchor = self.selection.is_anchor(global_r, col_idx);
+                                if is_anchor {
+                                    painter.rect_filled(
+                                        cell_rect,
+                                        0.0,
+                                        theme::accent_anchor_bg(),
+                                    );
+                                } else if in_sel {
+                                    painter.rect_filled(cell_rect, 0.0, theme::accent_cell_bg());
+                                }
+
+                                // Cell pointer selection
+                                if self.popover.is_none()
+                                    && self.resizing_col.is_none()
+                                    && !widget_dragging
+                                {
+                                    if let Some(pos) = latest_pos {
+                                        if body_clip_rect.contains(pos) && cell_rect.contains(pos)
+                                        {
+                                            if primary_pressed {
+                                                pending_begin = Some((coord, shift_down));
+                                            } else if self.selection.is_dragging && primary_down {
+                                                if self.selection.is_row_drag {
+                                                    pending_row_extend = Some(global_r);
+                                                } else {
+                                                    pending_extend = Some(coord);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Paint text
+                                if let Some(row_data) = row_opt {
+                                    if let Some(val_idx) = col_idx.checked_sub(self.col_slice_start)
+                                    {
+                                        if let Some(Some(val)) = row_data.values.get(val_idx) {
+                                            let col_meta = &cols[col_idx];
+                                            let (ct, has_f) =
+                                                row_data.cell_type_at(col_meta.col_pos);
+                                            let txt_col = if ct == CellType::Error {
+                                                DANGER
+                                            } else if is_pre_hdr {
+                                                TEXT_MUTED
+                                            } else if has_f {
+                                                Color32::from_rgb(0xB8, 0xDF, 0xFF)
+                                            } else {
+                                                TEXT_PRIMARY
+                                            };
+                                            let is_right = ct == CellType::Number;
+                                            let font = if is_right || ct == CellType::Date {
+                                                egui::FontId::monospace(11.5)
+                                            } else {
+                                                egui::FontId::proportional(12.0)
+                                            };
+                                            let display_val = if self.clean_numbers_display
+                                                && ct == CellType::Number
+                                            {
+                                                format_clean_excel_number(val)
+                                            } else {
+                                                Cow::Borrowed(val.as_str())
+                                            };
+                                            let galley = ui.fonts(|f| {
+                                                f.layout_no_wrap(
+                                                    display_val.replace(['\r', '\n'], " "),
+                                                    font,
+                                                    txt_col,
+                                                )
+                                            });
+                                            let cell_clip = painter.with_clip_rect(
+                                                cell_rect.shrink2(egui::vec2(5.0, 1.0)),
+                                            );
+                                            let text_pos = if is_right {
+                                                Pos2::new(
+                                                    (cell_rect.right() - 6.0 - galley.size().x)
+                                                        .max(cell_rect.left() + 5.0),
+                                                    cell_rect.center().y - galley.size().y * 0.5,
+                                                )
+                                            } else {
+                                                Pos2::new(
+                                                    cell_rect.left() + 6.0,
+                                                    cell_rect.center().y - galley.size().y * 0.5,
+                                                )
+                                            };
+                                            cell_clip.galley(text_pos, galley, txt_col);
+                                        }
+                                    }
+                                } else if col_idx == vis_c_start {
+                                    painter.text(
+                                        Pos2::new(cell_rect.left() + 6.0, cell_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        "...",
+                                        egui::FontId::monospace(11.0),
+                                        TEXT_MUTED,
+                                    );
+                                }
+
+                                painter.line_segment(
+                                    [cell_rect.right_top(), cell_rect.right_bottom()],
+                                    Stroke::new(0.5_f32, BORDER.gamma_multiply(0.5)),
+                                );
+                            }
+
+                            painter.line_segment(
+                                [row_rect.left_bottom(), row_rect.right_bottom()],
+                                Stroke::new(0.5_f32, BORDER.gamma_multiply(0.55)),
+                            );
+
+                            // Pinned Excel Row Number cell on the left (`viewport.min.x`)
+                            let rn_rect = Rect::from_min_size(
+                                Pos2::new(origin.x + viewport.min.x, y0),
+                                egui::vec2(ROW_NUM_COL_WIDTH, ROW_HEIGHT),
+                            );
+                            if self.popover.is_none()
+                                && self.resizing_col.is_none()
+                                && !widget_dragging
+                            {
+                                if let Some(pos) = latest_pos {
+                                    if row_num_clip_rect.contains(pos) && rn_rect.contains(pos) {
+                                        if primary_pressed {
+                                            pending_row_begin = Some((global_r, shift_down));
+                                        } else if self.selection.is_dragging
+                                            && self.selection.is_row_drag
+                                            && primary_down
+                                        {
+                                            pending_row_extend = Some(global_r);
+                                        }
+                                    }
+                                }
+                            }
+                            let row_in_sel = active_sel_range
+                                .is_some_and(|r| global_r >= r.r_min && global_r <= r.r_max);
+                            let rn_bg = if row_in_sel {
+                                ACCENT.gamma_multiply(0.22)
+                            } else {
+                                BG_ELEVATED
+                            };
+                            painter.rect_filled(rn_rect, 0.0, rn_bg);
+                            painter.rect_stroke(
+                                rn_rect,
+                                0.0,
+                                Stroke::new(0.5_f32, BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+                            let rn_txt = if let Some(rd) = row_opt {
+                                if rd.excel_row > 0 {
+                                    if is_blank_r {
+                                        format!("{} ·", rd.excel_row)
+                                    } else {
+                                        rd.excel_row.to_string()
+                                    }
+                                } else {
+                                    (global_r + 1).to_string()
+                                }
+                            } else {
+                                (global_r + 1).to_string()
+                            };
+                            painter.text(
+                                Pos2::new(rn_rect.right() - 8.0, rn_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                rn_txt,
+                                egui::FontId::monospace(11.0),
+                                if row_in_sel {
+                                    TEXT_PRIMARY
+                                } else if is_blank_r {
+                                    TEXT_MUTED.gamma_multiply(0.7)
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            );
+                        }
+                    }
+
+                    let body_painter = painter.with_clip_rect(body_clip_rect);
+                    let range_to_clipped_rect = |range: CellRange| -> Option<Rect> {
+                        if page_rows == 0 || cols.is_empty() {
+                            return None;
+                        }
+                        let page_start = self.page_offset;
+                        let page_end = self.page_offset + page_rows;
+                        if range.r_max < page_start || range.r_min >= page_end {
+                            return None;
+                        }
+                        let local_r_min = range.r_min.saturating_sub(page_start);
+                        let local_r_max = (range.r_max - page_start).min(page_rows - 1);
+                        let c_min = range.c_min.min(cols.len() - 1);
+                        let c_max = range.c_max.min(cols.len() - 1);
+                        let raw_top = origin.y
+                            + HEADER_HEIGHT
+                            + (local_r_min as f32) * ROW_HEIGHT
+                            - if range.r_min < page_start { 16.5 } else { 0.0 };
+                        let raw_bot = origin.y
+                            + HEADER_HEIGHT
+                            + ((local_r_max + 1) as f32) * ROW_HEIGHT
+                            + if range.r_max >= page_end { 16.5 } else { 0.0 };
+                        let raw_left = origin.x + col_x_starts[c_min];
+                        let raw_right = origin.x + col_x_starts[c_max + 1];
+                        if raw_right <= body_clip_rect.left()
+                            || raw_left >= body_clip_rect.right()
+                            || raw_bot <= body_clip_rect.top()
+                            || raw_top >= body_clip_rect.bottom()
+                        {
+                            return None;
+                        }
+
+                        const PERIOD: f32 = 5.5;
+                        let top = if raw_top < body_clip_rect.top() - 16.5 {
+                            raw_top + ((body_clip_rect.top() - 11.0 - raw_top) / PERIOD).floor() * PERIOD
+                        } else {
+                            raw_top
+                        };
+                        let bot = if raw_bot > body_clip_rect.bottom() + 16.5 {
+                            raw_bot - ((raw_bot - (body_clip_rect.bottom() + 11.0)) / PERIOD).floor() * PERIOD
+                        } else {
+                            raw_bot
+                        };
+                        let left = if raw_left < body_clip_rect.left() - 16.5 {
+                            raw_left + ((body_clip_rect.left() - 11.0 - raw_left) / PERIOD).floor() * PERIOD
+                        } else {
+                            raw_left
+                        };
+                        let right = if raw_right > body_clip_rect.right() + 16.5 {
+                            raw_right - ((raw_right - (body_clip_rect.right() + 11.0)) / PERIOD).floor() * PERIOD
+                        } else {
+                            raw_right
+                        };
+                        Some(Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bot)))
+                    };
+
+                    if let Some(cr_rect) = self.copied_range.and_then(range_to_clipped_rect) {
+                        let t = ui.input(|i| i.time) as f32;
+                        theme::draw_dotted_rect(
+                            &body_painter,
+                            cr_rect.shrink(0.5),
+                            ACCENT,
+                            1.5,
+                            t * 24.0,
+                        );
+                        ctx.request_repaint_after(Duration::from_millis(80));
+                    }
+                    if let Some(sr_rect) = active_sel_range.and_then(range_to_clipped_rect) {
+                        theme::draw_dotted_rect(
+                            &body_painter,
+                            sr_rect.shrink(0.5),
+                            theme::accent_dot_border(),
+                            1.5,
+                            0.0,
+                        );
+                    }
+
+                    // Frozen Header Row (pinned at `viewport.min.y`)
+                    let hdr_y = origin.y + viewport.min.y;
+                    let hdr_clip_rect = Rect::from_min_max(
+                        Pos2::new(origin.x + viewport.min.x + ROW_NUM_COL_WIDTH, hdr_y),
+                        Pos2::new(origin.x + viewport.max.x, hdr_y + HEADER_HEIGHT),
+                    );
+                    let hdr_hit_rect = Rect::from_min_max(
+                        hdr_clip_rect.min,
+                        Pos2::new(hdr_clip_rect.right() + 2.0, hdr_clip_rect.bottom()),
+                    );
+                    let hdr_painter = painter.with_clip_rect(hdr_clip_rect);
                     for col_idx in vis_c_start..=vis_c_end {
                         let x0 = origin.x + col_x_starts[col_idx];
                         let w = self.col_widths[col_idx];
-                        let cell_rect =
-                            Rect::from_min_size(Pos2::new(x0, y0), egui::vec2(w, ROW_HEIGHT));
-                        let coord = CellCoord {
-                            row: global_r,
-                            col: col_idx,
-                        };
-                        let in_sel = self.selection.contains(global_r, col_idx);
-                        let is_anchor = self.selection.is_anchor(global_r, col_idx);
-                        if is_anchor {
-                            painter.rect_filled(cell_rect, 0.0, theme::accent_anchor_bg());
-                        } else if in_sel {
-                            painter.rect_filled(cell_rect, 0.0, theme::accent_cell_bg());
-                        }
+                        let hdr_rect = Rect::from_min_size(
+                            Pos2::new(x0, hdr_y),
+                            egui::vec2(w, HEADER_HEIGHT),
+                        );
+                        let col = &cols[col_idx];
 
-                        if in_sel {
-                            sel_union_rect = Some(match sel_union_rect {
-                                Some(r) => r.union(cell_rect),
-                                None => cell_rect,
-                            });
-                        }
-                        if let Some(cr) = self.copied_range {
-                            if global_r >= cr.r_min
-                                && global_r <= cr.r_max
-                                && col_idx >= cr.c_min
-                                && col_idx <= cr.c_max
-                            {
-                                copied_union_rect = Some(match copied_union_rect {
-                                    Some(r) => r.union(cell_rect),
-                                    None => cell_rect,
-                                });
-                            }
-                        }
+                        hdr_painter.rect_filled(hdr_rect, 0.0, BG_ELEVATED);
+                        hdr_painter.rect_stroke(
+                            hdr_rect,
+                            0.0,
+                            Stroke::new(0.75_f32, BORDER),
+                            egui::StrokeKind::Inside,
+                        );
 
-                        // Cell pointer selection
-                        if self.popover.is_none() && self.resizing_col.is_none() {
+                        // Resize handle on right edge (6px wide)
+                        let resize_rect = Rect::from_min_max(
+                            Pos2::new(hdr_rect.right() - 4.0, hdr_rect.top()),
+                            Pos2::new(hdr_rect.right() + 2.0, hdr_rect.bottom()),
+                        );
+                        if self.popover.is_none() {
                             if let Some(pos) = latest_pos {
-                                if body_clip_rect.contains(pos) && cell_rect.contains(pos) {
-                                    if primary_pressed {
-                                        pending_begin = Some((coord, shift_down));
-                                    } else if self.selection.is_dragging && primary_down {
-                                        pending_extend = Some(coord);
+                                if hdr_hit_rect.contains(pos) && resize_rect.contains(pos) {
+                                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                    if primary_pressed && !widget_dragging {
+                                        self.resizing_col = Some((col_idx, pos.x, w));
                                     }
                                 }
                             }
                         }
 
-                        // Paint text
-                        if let Some(row_data) = row_opt {
-                            if let Some(val_idx) = col_idx.checked_sub(self.col_slice_start) {
-                                if let Some(Some(val)) = row_data.values.get(val_idx) {
-                                    let col_meta = &cols[col_idx];
-                                    let (ct, has_f) = row_data.cell_type_at(col_meta.col_pos);
-                                    let txt_col = if ct == CellType::Error {
-                                        DANGER
-                                    } else if is_pre_hdr {
-                                        TEXT_MUTED
-                                    } else if has_f {
-                                        Color32::from_rgb(0xB8, 0xDF, 0xFF)
-                                    } else {
-                                        TEXT_PRIMARY
-                                    };
-                                    let is_right = ct == CellType::Number;
-                                    let font = if is_right || ct == CellType::Date {
-                                        egui::FontId::monospace(11.5)
-                                    } else {
-                                        egui::FontId::proportional(12.0)
-                                    };
-                                    let display_val = if self.clean_numbers_display
-                                        && ct == CellType::Number
-                                    {
-                                        format_clean_excel_number(val)
-                                    } else {
-                                        Cow::Borrowed(val.as_str())
-                                    };
-                                    let galley = ui.fonts(|f| {
-                                        f.layout_no_wrap(
-                                            display_val.replace(['\r', '\n'], " "),
-                                            font,
-                                            txt_col,
-                                        )
-                                    });
-                                    let cell_clip = painter
-                                        .with_clip_rect(cell_rect.shrink2(egui::vec2(5.0, 1.0)));
-                                    let text_pos = if is_right {
-                                        Pos2::new(
-                                            (cell_rect.right() - 6.0 - galley.size().x)
-                                                .max(cell_rect.left() + 5.0),
-                                            cell_rect.center().y - galley.size().y * 0.5,
-                                        )
-                                    } else {
-                                        Pos2::new(
-                                            cell_rect.left() + 6.0,
-                                            cell_rect.center().y - galley.size().y * 0.5,
-                                        )
-                                    };
-                                    cell_clip.galley(text_pos, galley, txt_col);
+                        // Filter icon rect (`15x15`)
+                        let filt_rect = Rect::from_center_size(
+                            Pos2::new(hdr_rect.right() - 13.0, hdr_rect.center().y),
+                            egui::vec2(15.0, 15.0),
+                        );
+                        let sort_rect = Rect::from_min_max(
+                            hdr_rect.min,
+                            Pos2::new(
+                                (filt_rect.left() - 3.0).max(hdr_rect.left() + 6.0),
+                                hdr_rect.bottom(),
+                            ),
+                        );
+
+                        let is_filt_active = self.filter.has_column_filter(&col.internal_id)
+                            || self
+                                .popover
+                                .as_ref()
+                                .is_some_and(|p| p.col_id == col.internal_id);
+                        let filt_hovered = self.popover.is_none()
+                            && hover_pos.is_some_and(|p| hdr_clip_rect.contains(p) && filt_rect.contains(p));
+                        theme::draw_filter_chevron(
+                            &hdr_painter,
+                            filt_rect,
+                            is_filt_active,
+                            filt_hovered,
+                        );
+
+                        if primary_pressed
+                            && self.popover.is_none()
+                            && self.resizing_col.is_none()
+                            && !widget_dragging
+                        {
+                            if let Some(pos) = latest_pos {
+                                if hdr_clip_rect.contains(pos) {
+                                    if filt_rect.contains(pos) {
+                                        clicked_filter = Some((
+                                            col_idx,
+                                            Pos2::new(
+                                                hdr_rect.left().max(hdr_clip_rect.left()),
+                                                hdr_rect.bottom() + 2.0,
+                                            ),
+                                        ));
+                                    } else if sort_rect.contains(pos) {
+                                        clicked_sort = Some(col.internal_id.clone());
+                                    }
                                 }
                             }
-                        } else if col_idx == vis_c_start {
-                            painter.text(
-                                Pos2::new(cell_rect.left() + 6.0, cell_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                "...",
-                                egui::FontId::monospace(11.0),
-                                TEXT_MUTED,
-                            );
                         }
 
-                        painter.line_segment(
-                            [cell_rect.right_top(), cell_rect.right_bottom()],
-                            Stroke::new(0.5_f32, BORDER.gamma_multiply(0.5)),
+                        // Header label + duplicate/blank styling + sort triangle
+                        let is_sorted = self
+                            .sort
+                            .as_ref()
+                            .is_some_and(|s| s.col_id == col.internal_id);
+                        let hdr_color = if col.is_blank_header {
+                            TEXT_MUTED
+                        } else {
+                            TEXT_PRIMARY
+                        };
+                        let hdr_galley = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                col.display_header.clone(),
+                                egui::FontId::proportional(12.0),
+                                hdr_color,
+                            )
+                        });
+                        let text_clip_rect = Rect::from_min_max(
+                            Pos2::new(sort_rect.left() + 4.0, sort_rect.top() + 2.0),
+                            Pos2::new(
+                                (sort_rect.right() - if is_sorted { 15.0 } else { 4.0 })
+                                    .max(sort_rect.left() + 6.0),
+                                sort_rect.bottom() - 2.0,
+                            ),
+                        )
+                        .intersect(hdr_clip_rect);
+                        let hdr_clip = hdr_painter.with_clip_rect(text_clip_rect);
+                        hdr_clip.galley(
+                            Pos2::new(
+                                sort_rect.left() + 6.0,
+                                sort_rect.center().y - hdr_galley.size().y * 0.5,
+                            ),
+                            hdr_galley,
+                            hdr_color,
                         );
+
+                        if let Some(s) = &self.sort {
+                            if s.col_id == col.internal_id {
+                                theme::draw_sort_triangle(
+                                    &hdr_painter,
+                                    Pos2::new(sort_rect.right() - 8.0, sort_rect.center().y),
+                                    s.ascending,
+                                    ACCENT,
+                                );
+                            }
+                        }
                     }
 
-                    painter.line_segment(
-                        [row_rect.left_bottom(), row_rect.right_bottom()],
-                        Stroke::new(0.5_f32, BORDER.gamma_multiply(0.55)),
+                    // Top-left corner frozen cell (`Excel Row`)
+                    let corner_rect = Rect::from_min_size(
+                        Pos2::new(origin.x + viewport.min.x, hdr_y),
+                        egui::vec2(ROW_NUM_COL_WIDTH, HEADER_HEIGHT),
                     );
-
-                    // Pinned Excel Row Number cell on the left (`viewport.min.x`)
-                    let rn_rect = Rect::from_min_size(
-                        Pos2::new(origin.x + viewport.min.x, y0),
-                        egui::vec2(ROW_NUM_COL_WIDTH, ROW_HEIGHT),
-                    );
-                    painter.rect_filled(rn_rect, 0.0, BG_ELEVATED);
+                    painter.rect_filled(corner_rect, 0.0, BG_ELEVATED);
                     painter.rect_stroke(
-                        rn_rect,
+                        corner_rect,
                         0.0,
-                        Stroke::new(0.5_f32, BORDER),
+                        Stroke::new(1.0_f32, BORDER),
                         egui::StrokeKind::Inside,
                     );
-                    let rn_txt = if let Some(rd) = row_opt {
-                        if rd.excel_row > 0 {
-                            if is_blank_r {
-                                format!("{} ·", rd.excel_row)
-                            } else {
-                                rd.excel_row.to_string()
-                            }
-                        } else {
-                            (global_r + 1).to_string()
-                        }
-                    } else {
-                        (global_r + 1).to_string()
-                    };
                     painter.text(
-                        Pos2::new(rn_rect.right() - 8.0, rn_rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        rn_txt,
-                        egui::FontId::monospace(11.0),
-                        if is_blank_r {
-                            TEXT_MUTED.gamma_multiply(0.7)
-                        } else {
-                            TEXT_MUTED
-                        },
+                        corner_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Row #",
+                        egui::FontId::proportional(11.5),
+                        TEXT_MUTED,
                     );
-                }
-            }
+                })
+            })
+            .inner;
 
-            if let Some(cr_rect) = copied_union_rect {
-                let t = ui.input(|i| i.time) as f32;
-                theme::draw_dotted_rect(&painter, cr_rect.shrink(0.5), ACCENT, 1.5, t * 24.0);
-                ctx.request_repaint_after(Duration::from_millis(80));
-            }
-            if let Some(sr_rect) = sel_union_rect {
-                theme::draw_dotted_rect(
-                    &painter,
-                    sr_rect.shrink(0.5),
-                    theme::accent_dot_border(),
-                    1.5,
-                    0.0,
-                );
-            }
-
-            // Frozen Header Row (pinned at `viewport.min.y`)
-            let hdr_y = origin.y + viewport.min.y;
-            for col_idx in vis_c_start..=vis_c_end {
-                let x0 = origin.x + col_x_starts[col_idx];
-                let w = self.col_widths[col_idx];
-                let hdr_rect =
-                    Rect::from_min_size(Pos2::new(x0, hdr_y), egui::vec2(w, HEADER_HEIGHT));
-                let col = &cols[col_idx];
-
-                painter.rect_filled(hdr_rect, 0.0, BG_ELEVATED);
-                painter.rect_stroke(
-                    hdr_rect,
-                    0.0,
-                    Stroke::new(0.75_f32, BORDER),
-                    egui::StrokeKind::Inside,
-                );
-
-                // Resize handle on right edge (6px wide)
-                let resize_rect = Rect::from_min_max(
-                    Pos2::new(hdr_rect.right() - 4.0, hdr_rect.top()),
-                    Pos2::new(hdr_rect.right() + 2.0, hdr_rect.bottom()),
-                );
-                if let Some(pos) = latest_pos {
-                    if resize_rect.contains(pos) {
-                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                        if primary_pressed {
-                            self.resizing_col = Some((col_idx, pos.x, w));
-                        }
-                    }
-                }
-
-                // Filter icon rect (`16x16`)
-                let filt_rect = Rect::from_center_size(
-                    Pos2::new(hdr_rect.right() - 13.0, hdr_rect.center().y),
-                    egui::vec2(15.0, 15.0),
-                );
-                let sort_rect = Rect::from_min_max(
-                    hdr_rect.min,
-                    Pos2::new(
-                        (filt_rect.left() - 3.0).max(hdr_rect.left() + 6.0),
-                        hdr_rect.bottom(),
-                    ),
-                );
-
-                let is_filt_active = self.filter.has_column_filter(&col.internal_id)
-                    || self
-                        .popover
-                        .as_ref()
-                        .is_some_and(|p| p.col_id == col.internal_id);
-                let filt_hovered = hover_pos.is_some_and(|p| filt_rect.contains(p));
-                theme::draw_filter_chevron(&painter, filt_rect, is_filt_active, filt_hovered);
-
-                if primary_pressed && self.resizing_col.is_none() {
-                    if let Some(pos) = latest_pos {
-                        if filt_rect.contains(pos) {
-                            clicked_filter = Some((
-                                col_idx,
-                                Pos2::new(hdr_rect.left(), hdr_rect.bottom() + 2.0),
-                            ));
-                        } else if sort_rect.contains(pos) {
-                            clicked_sort = Some(col.internal_id.clone());
-                        }
-                    }
-                }
-
-                // Header label + duplicate/blank styling + sort triangle
-                let hdr_color = if col.is_blank_header {
-                    TEXT_MUTED
-                } else {
-                    TEXT_PRIMARY
-                };
-                let hdr_galley = ui.fonts(|f| {
-                    f.layout_no_wrap(
-                        col.display_header.clone(),
-                        egui::FontId::proportional(12.0),
-                        hdr_color,
-                    )
-                });
-                let hdr_clip = painter.with_clip_rect(sort_rect.shrink2(egui::vec2(4.0, 2.0)));
-                hdr_clip.galley(
-                    Pos2::new(
-                        sort_rect.left() + 6.0,
-                        sort_rect.center().y - hdr_galley.size().y * 0.5,
-                    ),
-                    hdr_galley,
-                    hdr_color,
-                );
-
-                if let Some(s) = &self.sort {
-                    if s.col_id == col.internal_id {
-                        theme::draw_sort_triangle(
-                            &painter,
-                            Pos2::new(sort_rect.right() - 8.0, sort_rect.center().y),
-                            s.ascending,
-                            ACCENT,
-                        );
-                    }
-                }
-            }
-
-            // Top-left corner frozen cell (`Excel Row`)
-            let corner_rect = Rect::from_min_size(
-                Pos2::new(origin.x + viewport.min.x, hdr_y),
-                egui::vec2(ROW_NUM_COL_WIDTH, HEADER_HEIGHT),
-            );
-            painter.rect_filled(corner_rect, 0.0, BG_ELEVATED);
-            painter.rect_stroke(
-                corner_rect,
-                0.0,
-                Stroke::new(1.0_f32, BORDER),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                corner_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Row #",
-                egui::FontId::proportional(11.5),
-                TEXT_MUTED,
-            );
-        });
-
-        // Apply selectionbegin/extend and edge autoscroll
+        // Apply selection begin/extend (cell and Row # gutter) and 2D edge auto-scroll
         if let Some((coord, is_shift)) = pending_begin {
             if let Some(focused_id) = ctx.memory(|m| m.focused()) {
                 ctx.memory_mut(|m| m.surrender_focus(focused_id));
             }
             self.selection.begin_selection(coord, is_shift);
         }
+        if let Some((row, is_shift)) = pending_row_begin {
+            if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(focused_id));
+            }
+            self.selection.begin_row_selection(row, cols.len(), is_shift);
+        }
         if let Some(coord) = pending_extend {
             self.selection.extend_drag(coord);
         }
+        if let Some(row) = pending_row_extend {
+            self.selection.extend_row_drag(row, cols.len());
+        }
 
-        if self.selection.is_dragging && primary_down && self.popover.is_none() && page_rows > 0 {
+        if self.selection.is_dragging
+            && primary_down
+            && !widget_dragging
+            && self.popover.is_none()
+            && page_rows > 0
+            && !cols.is_empty()
+        {
             let body_vp = Rect::from_min_max(
                 Pos2::new(
                     scroll_out.inner_rect.left() + ROW_NUM_COL_WIDTH,
@@ -2501,6 +2890,20 @@ impl GridTabState {
                 scroll_out.inner_rect.max,
             );
             if let (Some(pos), Some((vis_min, vis_max))) = (latest_pos, vis_row_bounds) {
+                // Determine pointer's current column when horizontally within the data viewport
+                let pointer_col = if pos.x >= body_vp.left() && pos.x <= body_vp.right() {
+                    let content_x = viewport_min_out.x + (pos.x - scroll_out.inner_rect.left());
+                    Some(
+                        col_x_starts
+                            .partition_point(|&x| x <= content_x)
+                            .saturating_sub(1)
+                            .min(cols.len() - 1),
+                    )
+                } else {
+                    None
+                };
+
+                // Vertical edge auto-scroll
                 let mut v_dir: Option<(isize, usize, u128)> = None;
                 if pos.y > body_vp.bottom() {
                     let (st, ms) = autoscroll_pace(pos.y - body_vp.bottom());
@@ -2513,16 +2916,23 @@ impl GridTabState {
                     if self.last_autoscroll.elapsed().as_millis() >= ms {
                         self.last_autoscroll = Instant::now();
                         let cur_r = self.selection.active.map(|c| c.row).unwrap_or(vis_max);
-                        let cur_c = self.selection.active.map(|c| c.col).unwrap_or(0);
+                        let target_c = pointer_col
+                            .or_else(|| self.selection.active.map(|c| c.col))
+                            .unwrap_or(0)
+                            .min(cols.len() - 1);
                         let next_r = if dir > 0 {
-                            cur_r.max(vis_min).saturating_add(step).min(total_rows - 1)
+                            cur_r.max(vis_max).saturating_add(step).min(total_rows - 1)
                         } else {
-                            cur_r.min(vis_max).saturating_sub(step)
+                            cur_r.min(vis_min).saturating_sub(step)
                         };
-                        self.selection.extend_drag(CellCoord {
-                            row: next_r,
-                            col: cur_c,
-                        });
+                        if self.selection.is_row_drag {
+                            self.selection.extend_row_drag(next_r, cols.len());
+                        } else {
+                            self.selection.extend_drag(CellCoord {
+                                row: next_r,
+                                col: target_c,
+                            });
+                        }
                         if total_rows > PAGE_WINDOW_THRESHOLD {
                             self.page_offset = (next_r / PAGE_SIZE) * PAGE_SIZE;
                         }
@@ -2531,10 +2941,72 @@ impl GridTabState {
                     }
                     ctx.request_repaint();
                 }
+
+                // Horizontal edge auto-scroll (cell/range drags only)
+                if !self.selection.is_row_drag {
+                    let mut h_dir: Option<(isize, u128)> = None;
+                    if pos.x > body_vp.right() {
+                        h_dir = Some((1, h_autoscroll_pace(pos.x - body_vp.right())));
+                    } else if pos.x < body_vp.left() {
+                        h_dir = Some((-1, h_autoscroll_pace(body_vp.left() - pos.x)));
+                    }
+                    if let Some((dir, ms)) = h_dir {
+                        if self.last_h_autoscroll.elapsed().as_millis() >= ms {
+                            self.last_h_autoscroll = Instant::now();
+                            let cur_c = self
+                                .selection
+                                .active
+                                .map(|c| c.col)
+                                .unwrap_or(0)
+                                .min(cols.len() - 1);
+                            let target_r = if pos.y >= body_vp.top() && pos.y <= body_vp.bottom() {
+                                let local_y =
+                                    pos.y - body_vp.top() + viewport_min_out.y.max(0.0);
+                                let local_r = (local_y / ROW_HEIGHT).floor().max(0.0) as usize;
+                                (self.page_offset + local_r).min(total_rows - 1)
+                            } else {
+                                self.selection
+                                    .active
+                                    .map(|c| c.row)
+                                    .unwrap_or(vis_min)
+                                    .min(total_rows - 1)
+                            };
+                            let (vis_c_min, vis_c_max) =
+                                vis_col_bounds.unwrap_or((0, cols.len() - 1));
+                            let next_c = if dir > 0 {
+                                cur_c.max(vis_c_max).saturating_add(1).min(cols.len() - 1)
+                            } else {
+                                cur_c.min(vis_c_min).saturating_sub(1)
+                            };
+                            self.selection.extend_drag(CellCoord {
+                                row: target_r,
+                                col: next_c,
+                            });
+                            if dir > 0 {
+                                let col_left = col_x_starts[next_c];
+                                let col_right = col_x_starts[next_c + 1];
+                                if col_right > viewport_min_out.x + viewport_size_out.x {
+                                    self.pending_hscroll_offset = Some(
+                                        (col_right - viewport_size_out.x)
+                                            .min(col_left - ROW_NUM_COL_WIDTH)
+                                            .max(0.0),
+                                    );
+                                }
+                            } else {
+                                let col_left = col_x_starts[next_c];
+                                if col_left < viewport_min_out.x + ROW_NUM_COL_WIDTH {
+                                    self.pending_hscroll_offset =
+                                        Some((col_left - ROW_NUM_COL_WIDTH).max(0.0));
+                                }
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                }
             }
         }
 
-        if primary_released {
+        if primary_released || !primary_down {
             self.selection.end_drag();
         }
 
@@ -2662,6 +3134,7 @@ impl GridTabState {
                 None => (true, HashSet::new(), true, false),
             };
 
+        let initial_search = existing.text_contains.clone();
         self.popover = Some(FilterPopoverState {
             col_id: col.internal_id.clone(),
             display_name: format!("{} ({})", col.display_header, col.internal_id),
@@ -2690,7 +3163,7 @@ impl GridTabState {
             target,
             col_id: col.internal_id.clone(),
             filter: self.filter.clone(),
-            search: String::new(),
+            search: initial_search,
         });
     }
 
@@ -2794,12 +3267,18 @@ impl GridTabState {
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(pop_w);
-                        ui.horizontal(|ui| {
-                            ui.strong(format!("Filter: {display_name}"));
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("X").clicked() {
-                                    close_pop = true;
-                                }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("X").clicked() {
+                                close_pop = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("Filter: {display_name}")).strong(),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&display_name);
                             });
                         });
                         ui.separator();
@@ -2923,29 +3402,37 @@ impl GridTabState {
                                         }
                                         Some(val) => {
                                             let mut checked = pop.checked_values.contains(val);
-                                            ui.horizontal(|ui| {
-                                                if ui.checkbox(&mut checked, val).changed() {
-                                                    pop.checklist_touched = true;
-                                                    pop.select_all = false;
-                                                    if checked {
-                                                        pop.checked_values.insert(val.clone());
-                                                    } else {
-                                                        pop.checked_values.remove(val);
-                                                    }
-                                                    auto_apply = true;
-                                                }
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new(format_count(item.count))
-                                                                .color(TEXT_MUTED)
-                                                                .monospace()
-                                                                .size(11.0),
-                                                        );
-                                                    },
-                                                );
-                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format_count(item.count))
+                                                            .color(TEXT_MUTED)
+                                                            .monospace()
+                                                            .size(11.0),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(Align::Center),
+                                                        |ui| {
+                                                            let short = truncate_display(val, 26);
+                                                            let cb = ui
+                                                                .checkbox(&mut checked, short.as_ref())
+                                                                .on_hover_text(val);
+                                                            if cb.changed() {
+                                                                pop.checklist_touched = true;
+                                                                pop.select_all = false;
+                                                                if checked {
+                                                                    pop.checked_values
+                                                                        .insert(val.clone());
+                                                                } else {
+                                                                    pop.checked_values.remove(val);
+                                                                }
+                                                                auto_apply = true;
+                                                            }
+                                                        },
+                                                    );
+                                                },
+                                            );
                                         }
                                     }
                                 }
@@ -2971,10 +3458,19 @@ impl GridTabState {
             }
         }
 
+        let has_pending_dirty = self
+            .popover
+            .as_ref()
+            .is_some_and(|p| p.search_dirty_since.is_some() || p.range_dirty_since.is_some());
+
         if let Some(new_sort) = set_sort {
             self.sort = new_sort;
+            if has_pending_dirty {
+                self.apply_popover_filter(worker);
+            } else {
+                self.trigger_requery(worker);
+            }
             self.popover = None;
-            self.trigger_requery(worker);
             return;
         }
         if clear_col {
@@ -2983,7 +3479,7 @@ impl GridTabState {
             self.trigger_requery(worker);
             return;
         }
-        if auto_apply {
+        if auto_apply || (close_pop && has_pending_dirty) {
             self.apply_popover_filter(worker);
         }
         if close_pop {
@@ -2995,23 +3491,36 @@ impl GridTabState {
         let Some(range) = self.selection.range() else {
             return;
         };
+        let cache_end = self.cache_offset + self.cached_rows.len();
+        let has_any_cached_row = !self.cached_rows.is_empty()
+            && range.r_max >= self.cache_offset
+            && range.r_min < cache_end;
+        if !has_any_cached_row {
+            self.set_copy_flash("Selection is outside cached rows — scroll to it first".into());
+            return;
+        }
         let tsv = build_selection_tsv(
             range,
             self.cache_offset,
             &self.cached_rows,
             self.col_slice_start,
         );
-        if !tsv.is_empty() {
-            let cols = self.active_columns();
-            let stats = compute_selection_stats(
-                range,
-                self.cache_offset,
-                &self.cached_rows,
-                self.col_slice_start,
-                &cols,
-            );
-            ctx.copy_text(tsv);
-            self.copied_range = Some(range);
+        let cols = self.active_columns();
+        let stats = compute_selection_stats(
+            range,
+            self.cache_offset,
+            &self.cached_rows,
+            self.col_slice_start,
+            &cols,
+        );
+        ctx.copy_text(tsv);
+        self.copied_range = Some(range);
+        if stats.has_uncached {
+            self.set_copy_flash(format!(
+                "Copied {} cached cell(s) (partial — range exceeds cache)",
+                format_count(stats.count as i64)
+            ));
+        } else {
             self.set_copy_flash(format!(
                 "Copied {} cell(s) (full precision TSV)",
                 format_count(stats.count as i64)
@@ -3029,6 +3538,16 @@ fn autoscroll_pace(overshoot: f32) -> (usize, u128) {
         (2, 40)
     } else {
         (4, 35)
+    }
+}
+
+fn h_autoscroll_pace(overshoot: f32) -> u128 {
+    if overshoot <= 24.0 {
+        110
+    } else if overshoot <= 64.0 {
+        65
+    } else {
+        40
     }
 }
 
@@ -3059,19 +3578,35 @@ impl ManualColRef {
     }
 }
 
+fn truncate_display(s: &str, max_chars: usize) -> Cow<'_, str> {
+    let has_nl = s.contains(['\r', '\n']);
+    if !has_nl {
+        let mut chars = s.chars();
+        let _ = chars.by_ref().take(max_chars).count();
+        if chars.next().is_none() {
+            return Cow::Borrowed(s);
+        }
+    }
+    let flat = if has_nl {
+        Cow::Owned(s.replace(['\r', '\n'], " "))
+    } else {
+        Cow::Borrowed(s)
+    };
+    let mut chars = flat.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        Cow::Owned(format!("{prefix}…"))
+    } else {
+        flat
+    }
+}
+
 fn resolve_col_ref(prev: &ManualColRef, cols: &[DynamicColumn]) -> Option<ManualColRef> {
     cols.iter()
         .find(|c| {
             c.display_header == prev.display_header
                 && c.duplicate_occurrence == prev.duplicate_occurrence
         })
-        .or_else(|| {
-            cols.iter()
-                .find(|c| c.display_header == prev.display_header)
-        })
-        .or_else(|| {
-            cols.iter()
-                .find(|c| c.internal_id == prev.internal_id && c.display_header == prev.display_header)
-        })
+        .or_else(|| cols.iter().find(|c| c.display_header == prev.display_header))
         .map(ManualColRef::from_col)
 }

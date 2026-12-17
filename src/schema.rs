@@ -310,9 +310,10 @@ pub fn format_raw_f64(val: f64) -> String {
     if !val.is_finite() {
         return String::new();
     }
-    let clean = if val.abs() < 1e15 {
+    let clean = if val.abs() < 1e15 && val != 0.0 {
         let rounded = (val * 1e10).round() / 1e10;
-        if (val - rounded).abs() < 1e-9 {
+        let tol = val.abs() * 1e-12;
+        if (val - rounded).abs() <= tol {
             rounded
         } else {
             val
@@ -333,7 +334,7 @@ pub fn format_clean_excel_number(raw: &str) -> Cow<'_, str> {
     if trimmed.is_empty() {
         return Cow::Borrowed(raw);
     }
-    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    let unsigned = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
     if unsigned.len() >= 2 && unsigned.starts_with('0') && !unsigned.starts_with("0.") {
         return Cow::Borrowed(raw);
     }
@@ -352,11 +353,12 @@ pub fn format_clean_excel_number(raw: &str) -> Cow<'_, str> {
     if !val.is_finite() || val == 0.0 || val.abs() >= 1e15 {
         return Cow::Borrowed(raw);
     }
-    let tol = val.abs().max(1.0) * 1e-11;
+    let rel_tol = val.abs() * 1e-12;
     for d in 0..=10 {
         let factor = 10_f64.powi(d);
         let rounded = (val * factor).round() / factor;
-        if (val - rounded).abs() <= tol {
+        let step_tol = 10_f64.powi(-d) * 1e-5;
+        if (val - rounded).abs() <= rel_tol.min(step_tol) {
             let mut s = format!("{:.*}", d as usize, rounded);
             if s.contains('.') {
                 while s.ends_with('0') {
@@ -380,6 +382,9 @@ pub fn format_money(val: f64) -> String {
     let neg = val < 0.0;
     let abs = val.abs();
     let s = format!("{abs:.2}");
+    if s == "0.00" {
+        return s;
+    }
     let Some((int_part, frac_part)) = s.split_once('.') else {
         return s;
     };
@@ -525,8 +530,11 @@ mod tests {
     fn formats_money_counts_and_raw_f64() {
         assert_eq!(format_money(1234567.8), "1,234,567.80");
         assert_eq!(format_money(-42.5), "-42.50");
+        assert_eq!(format_money(-0.001), "0.00");
         assert_eq!(format_count(5000000), "5,000,000");
         assert_eq!(format_raw_f64(0.1 + 0.2), "0.3");
+        assert_eq!(format_raw_f64(4e-11), "0.00000000004");
+        assert_eq!(format_raw_f64(0.12345678904), "0.12345678904");
     }
 
     #[test]
@@ -538,6 +546,20 @@ mod tests {
         assert_eq!(format_clean_excel_number("9.73"), "9.73");
         assert_eq!(format_clean_excel_number("1.2345678901"), "1.2345678901");
         assert_eq!(format_clean_excel_number("00102030"), "00102030");
+        assert_eq!(format_clean_excel_number("+00102030"), "+00102030");
         assert_eq!(format_clean_excel_number("-0.00"), "-0.00");
+        assert_eq!(
+            format_clean_excel_number("0.00000000001"),
+            "0.00000000001"
+        );
+        assert_eq!(format_clean_excel_number("1E-12"), "1E-12");
+        assert_eq!(
+            format_clean_excel_number("100000.01234567"),
+            "100000.01234567"
+        );
+        assert_eq!(
+            format_clean_excel_number("10000000000.01000000"),
+            "10000000000.01"
+        );
     }
 }

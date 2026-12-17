@@ -45,14 +45,19 @@ impl MappingProfile {
         if let Some(&target) = self.explicit_overrides.get(&norm) {
             return Some(Some(target));
         }
-        for (raw_k, &target) in &self.explicit_overrides {
+        let mut sorted_overrides: Vec<(&String, &CanonicalCol)> =
+            self.explicit_overrides.iter().collect();
+        sorted_overrides.sort_by(|a, b| a.0.cmp(b.0));
+        for (raw_k, &target) in sorted_overrides {
             if normalize_header_token(raw_k) == norm {
                 return Some(Some(target));
             }
         }
-        for (&canonical, aliases) in &self.mappings {
-            if aliases.iter().any(|a| normalize_header_token(a) == norm) {
-                return Some(Some(canonical));
+        for canonical in CanonicalCol::ALL {
+            if let Some(aliases) = self.mappings.get(&canonical) {
+                if aliases.iter().any(|a| normalize_header_token(a) == norm) {
+                    return Some(Some(canonical));
+                }
             }
         }
         None
@@ -104,11 +109,15 @@ pub fn save_profile(dir: &Path, profile: &MappingProfile) -> Result<PathBuf> {
             }
         })
         .collect();
-    let file_stem = if slug.trim_matches('_').is_empty() {
-        "custom_profile"
+    let trimmed_stem = slug.trim_matches('_');
+    let mut file_stem = if trimmed_stem.is_empty() {
+        "custom_profile".to_string()
     } else {
-        slug.trim_matches('_')
+        trimmed_stem.to_string()
     };
+    if is_windows_reserved_stem(&file_stem) {
+        file_stem = format!("profile_{file_stem}");
+    }
     let path = dir.join(format!("{file_stem}.json"));
     let json = serde_json::to_string_pretty(profile).context("serializing mapping profile")?;
     std::fs::write(&path, json).with_context(|| format!("writing profile {}", path.display()))?;
@@ -161,9 +170,13 @@ pub fn apply_profile_to_scan(scan: &mut FolderScanResult, profile: Option<&Mappi
                             col.optional_gl_role = Some(role);
                             col.optional_role_source = OptionalRoleSource::Profile;
                         }
-                        _ => {
+                        Some(_) => {
                             col.optional_gl_role = None;
                             col.optional_role_source = OptionalRoleSource::None;
+                        }
+                        None => {
+                            col.optional_gl_role = None;
+                            col.optional_role_source = OptionalRoleSource::Profile;
                         }
                     }
                 }
@@ -240,8 +253,10 @@ pub fn build_profile_from_scan(
                     }
                 }
                 None => {
-                    if col.optional_role_source == OptionalRoleSource::Manual
-                        && !ignored_headers.iter().any(|h| h == &norm)
+                    if matches!(
+                        col.optional_role_source,
+                        OptionalRoleSource::Manual | OptionalRoleSource::Profile
+                    ) && !ignored_headers.iter().any(|h| h == &norm)
                     {
                         ignored_headers.push(norm);
                     }
@@ -249,6 +264,8 @@ pub fn build_profile_from_scan(
             }
         }
     }
+
+    ignored_headers.retain(|h| !explicit_overrides.contains_key(h));
 
     MappingProfile {
         profile_name,
@@ -259,9 +276,39 @@ pub fn build_profile_from_scan(
     }
 }
 
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::header_detect::{DetectedColumn, HeaderConfidence, HeaderSelection};
+    use crate::schema::ColumnKind;
 
     #[test]
     fn saves_and_reloads_optional_gl_profile() {
@@ -286,6 +333,105 @@ mod tests {
             Some(Some(CanonicalCol::Debit))
         );
         assert_eq!(loaded[0].resolve_header("AUTH_ID"), Some(None));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preserves_ignored_headers_across_profile_roundtrip_and_guards_windows_names() {
+        let mut scan = FolderScanResult {
+            input_dir: PathBuf::from("."),
+            scan_rows: 50,
+            total_workbooks: 1,
+            total_worksheets: 1,
+            estimated_total_rows: Some(10),
+            sheets: vec![SheetImportPlan {
+                workbook_path: PathBuf::from("wb.xlsx"),
+                workbook_name: "wb.xlsx".into(),
+                date_system: crate::xlsx_stream::DateSystem::Date1900,
+                sheet_name: "GL".into(),
+                sheet_index: 0,
+                sheet_state: "visible".into(),
+                declared_dimension: None,
+                declared_rows: None,
+                declared_cols: None,
+                preview_rows: vec![],
+                merged_cells: vec![],
+                max_col_seen_in_preview: 2,
+                header_selection: HeaderSelection {
+                    has_header_row: true,
+                    header_start_row: Some(1),
+                    header_end_row: Some(1),
+                    data_start_row: 2,
+                    confidence: HeaderConfidence::High,
+                    reason: String::new(),
+                },
+                columns: vec![
+                    DetectedColumn {
+                        col_pos: 0,
+                        excel_letter: "A".into(),
+                        internal_id: "col_0001".into(),
+                        original_header: Some("DATE".into()),
+                        display_header: "DATE".into(),
+                        multi_header_parts: vec![],
+                        is_blank_header: false,
+                        is_duplicate_header: false,
+                        duplicate_occurrence: 0,
+                        sample_values: vec![],
+                        inferred_kind: ColumnKind::Date,
+                        optional_gl_role: None,
+                        optional_role_source: OptionalRoleSource::None,
+                    },
+                    DetectedColumn {
+                        col_pos: 1,
+                        excel_letter: "B".into(),
+                        internal_id: "col_0002".into(),
+                        original_header: Some("LCY_AMT".into()),
+                        display_header: "LCY_AMT".into(),
+                        multi_header_parts: vec![],
+                        is_blank_header: false,
+                        is_duplicate_header: false,
+                        duplicate_occurrence: 0,
+                        sample_values: vec![],
+                        inferred_kind: ColumnKind::Number,
+                        optional_gl_role: None,
+                        optional_role_source: OptionalRoleSource::None,
+                    },
+                ],
+                header_signature: String::new(),
+                unsupported_features: vec![],
+                error: None,
+            }],
+            schema_groups: vec![],
+            elapsed_secs: 0.0,
+        };
+
+        let mut prof = MappingProfile {
+            profile_name: "CON".into(),
+            header_scan_rows: 50,
+            mappings: HashMap::new(),
+            explicit_overrides: HashMap::new(),
+            ignored_headers: vec!["DATE".into()],
+        };
+        prof.explicit_overrides
+            .insert("lcy amt".into(), CanonicalCol::Debit);
+
+        apply_profile_to_scan(&mut scan, Some(&prof));
+        assert_eq!(scan.sheets[0].columns[0].optional_gl_role, None);
+        assert_eq!(
+            scan.sheets[0].columns[0].optional_role_source,
+            OptionalRoleSource::Profile
+        );
+
+        let rebuilt = build_profile_from_scan("CON".into(), 50, &scan);
+        assert_eq!(rebuilt.ignored_headers, vec!["date".to_string()]);
+
+        let base = std::env::temp_dir().join(format!("rustd_prof_con_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let saved = save_profile(&base, &rebuilt).expect("save reserved name safely");
+        assert_eq!(
+            saved.file_name().and_then(|s| s.to_str()),
+            Some("profile_con.json")
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

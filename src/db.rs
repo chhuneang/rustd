@@ -172,6 +172,9 @@ pub struct SqlAnalysisResult {
 
 /// Opens a `.duckdb` or `.parquet` file and loads its dynamic `DatasetCatalog`.
 pub fn open_dataset_connection(path: &Path) -> Result<(Connection, DatasetCatalog)> {
+    if !path.is_file() {
+        bail!("Dataset file not found: {}", path.display());
+    }
     let is_parquet = path
         .extension()
         .and_then(|s| s.to_str())
@@ -194,7 +197,7 @@ pub fn open_dataset_connection(path: &Path) -> Result<(Connection, DatasetCatalo
 
     let has_v3_catalog: bool = conn
         .query_row(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name IN ('_rustd_meta', '_rustd_sheets', '_rustd_columns')",
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name IN ('_rustd_meta', '_rustd_sheets', '_rustd_columns')",
             [],
             |r| r.get::<_, i64>(0),
         )
@@ -204,7 +207,7 @@ pub fn open_dataset_connection(path: &Path) -> Result<(Connection, DatasetCatalo
     if has_v3_catalog {
         let catalog = load_v3_catalog(&conn)?;
         if catalog.output_format == "sharded_parquet" {
-            let _ = ensure_parquet_extension_ready();
+            ensure_parquet_extension_ready()?;
         }
         Ok((conn, catalog))
     } else {
@@ -401,6 +404,8 @@ fn synthesize_external_catalog(conn: &Connection, tables: Vec<String>) -> Result
                 || dtype.contains("DOUBLE")
                 || dtype.contains("FLOAT")
                 || dtype.contains("DECIMAL")
+                || dtype.contains("REAL")
+                || dtype.contains("NUMERIC")
             {
                 ColumnKind::Number
             } else if dtype.contains("DATE") || dtype.contains("TIMESTAMP") {
@@ -512,41 +517,117 @@ pub fn resolve_target_relation(
     }
 }
 
+fn is_valid_special_col(
+    col_id: &str,
+    has_combined_meta: bool,
+    is_external: bool,
+    allow_row_id: bool,
+) -> bool {
+    if is_external {
+        return false;
+    }
+    if col_id == "_excel_row" || (allow_row_id && col_id == "_row_id") {
+        return true;
+    }
+    has_combined_meta && matches!(col_id, "_workbook" | "_sheet_name")
+}
+
+fn sql_literal_from_duck_value(val: &DuckValue) -> String {
+    match val {
+        DuckValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
+        DuckValue::Double(d) => {
+            if !d.is_finite() {
+                "NULL".to_string()
+            } else if *d == 0.0 {
+                "0.0".to_string()
+            } else {
+                d.to_string()
+            }
+        }
+        DuckValue::BigInt(i) => i.to_string(),
+        _ => "NULL".to_string(),
+    }
+}
+
+enum SqlArgSink {
+    Bound(Vec<DuckValue>),
+    Inline,
+}
+
+impl SqlArgSink {
+    fn push_arg(&mut self, val: DuckValue) -> String {
+        match self {
+            Self::Bound(params) => {
+                params.push(val);
+                "?".to_string()
+            }
+            Self::Inline => sql_literal_from_duck_value(&val),
+        }
+    }
+}
+
 fn build_where_clause(
     filter: &GridFilter,
     cols: &[DynamicColumn],
     has_combined_meta: bool,
     is_external: bool,
 ) -> (String, Vec<DuckValue>) {
+    let mut sink = SqlArgSink::Bound(Vec::new());
+    let sql = build_where_clause_with_sink(
+        filter,
+        cols,
+        has_combined_meta,
+        is_external,
+        &mut sink,
+    );
+    let SqlArgSink::Bound(params) = sink else {
+        unreachable!();
+    };
+    (sql, params)
+}
+
+fn build_where_clause_with_sink(
+    filter: &GridFilter,
+    cols: &[DynamicColumn],
+    has_combined_meta: bool,
+    is_external: bool,
+    sink: &mut SqlArgSink,
+) -> String {
     let valid_ids: HashMap<&str, &DynamicColumn> =
         cols.iter().map(|c| (c.internal_id.as_str(), c)).collect();
 
     let mut clauses: Vec<String> = Vec::new();
-    let mut params: Vec<DuckValue> = Vec::new();
 
     let quick = filter.quick_search.trim();
     if !quick.is_empty() {
-        let pat = format!("%{quick}%");
         let target_cols: Vec<&str> = if filter.search_columns.is_empty() {
             cols.iter().map(|c| c.internal_id.as_str()).collect()
         } else {
             filter
                 .search_columns
                 .iter()
-                .filter_map(|id| valid_ids.get(id.as_str()).map(|c| c.internal_id.as_str()))
+                .filter_map(|id| {
+                    if let Some(c) = valid_ids.get(id.as_str()) {
+                        Some(c.internal_id.as_str())
+                    } else if is_valid_special_col(id, has_combined_meta, is_external, false) {
+                        Some(id.as_str())
+                    } else {
+                        None
+                    }
+                })
                 .collect()
         };
         let mut or_parts = Vec::new();
         for cid in target_cols {
             let ident = quote_ident(cid);
-            or_parts.push(format!("CAST({ident} AS VARCHAR) ILIKE ?"));
-            params.push(DuckValue::Text(pat.clone()));
+            let ph = sink.push_arg(DuckValue::Text(quick.to_string()));
+            or_parts.push(format!("contains(lower(CAST({ident} AS VARCHAR)), lower({ph}))"));
         }
-        if has_combined_meta && filter.search_columns.is_empty() {
-            or_parts.push("_workbook ILIKE ?".to_string());
-            or_parts.push("_sheet_name ILIKE ?".to_string());
-            params.push(DuckValue::Text(pat.clone()));
-            params.push(DuckValue::Text(pat.clone()));
+        if has_combined_meta && !is_external && filter.search_columns.is_empty() {
+            let ph1 = sink.push_arg(DuckValue::Text(quick.to_string()));
+            let ph2 = sink.push_arg(DuckValue::Text(quick.to_string()));
+            or_parts.push(format!("contains(lower(_workbook), lower({ph1}))"));
+            or_parts.push(format!("contains(lower(_sheet_name), lower({ph2}))"));
         }
         if !or_parts.is_empty() {
             clauses.push(format!("({})", or_parts.join(" OR ")));
@@ -558,28 +639,28 @@ fn build_where_clause(
             continue;
         }
         let col_meta = valid_ids.get(col_id.as_str()).copied();
-        let is_special_meta = matches!(col_id.as_str(), "_workbook" | "_sheet_name" | "_excel_row");
-        if col_meta.is_none() && !(has_combined_meta && is_special_meta) && col_id != "_excel_row" {
+        let valid_special = is_valid_special_col(col_id, has_combined_meta, is_external, false);
+        if col_meta.is_none() && !valid_special {
             continue;
         }
         let sql_col = quote_ident(col_id);
 
         let text = cf.text_contains.trim();
         if !text.is_empty() {
-            clauses.push(format!("CAST({sql_col} AS VARCHAR) ILIKE ?"));
-            params.push(DuckValue::Text(format!("%{text}%")));
+            let ph = sink.push_arg(DuckValue::Text(text.to_string()));
+            clauses.push(format!(
+                "contains(lower(CAST({sql_col} AS VARCHAR)), lower({ph}))"
+            ));
         }
 
         if let Some(vals) = &cf.selected_values {
             let mut sub = Vec::new();
             if !vals.is_empty() {
-                let placeholders = std::iter::repeat_n("?", vals.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                sub.push(format!("CAST({sql_col} AS VARCHAR) IN ({placeholders})"));
+                let mut phs = Vec::with_capacity(vals.len());
                 for v in vals {
-                    params.push(DuckValue::Text(v.clone()));
+                    phs.push(sink.push_arg(DuckValue::Text(v.clone())));
                 }
+                sub.push(format!("CAST({sql_col} AS VARCHAR) IN ({})", phs.join(",")));
             }
             if cf.include_blanks {
                 sub.push(format!(
@@ -593,37 +674,45 @@ fn build_where_clause(
             }
         }
 
-        let is_num =
-            col_meta.is_some_and(|c| c.inferred_kind.is_numeric()) || col_id == "_excel_row";
+        let is_num = col_meta.is_some_and(|c| c.inferred_kind.is_numeric())
+            || (!is_external && col_id == "_excel_row");
         let min_v = cf.min_val.trim();
         if !min_v.is_empty() {
             if is_num {
-                if let Ok(num) = min_v.replace(',', "").parse::<f64>() {
-                    clauses.push(format!("TRY_CAST({sql_col} AS DOUBLE) >= ?"));
-                    params.push(DuckValue::Double(num));
+                if let Ok(num) = min_v.replace([',', '$', ' '], "").parse::<f64>() {
+                    if num.is_finite() {
+                        let ph = sink.push_arg(DuckValue::Double(num));
+                        clauses.push(format!(
+                            "(isfinite(TRY_CAST({sql_col} AS DOUBLE)) AND TRY_CAST({sql_col} AS DOUBLE) >= {ph})"
+                        ));
+                    }
                 }
             } else {
-                clauses.push(format!("CAST({sql_col} AS VARCHAR) >= ?"));
-                params.push(DuckValue::Text(min_v.to_string()));
+                let ph = sink.push_arg(DuckValue::Text(min_v.to_string()));
+                clauses.push(format!("CAST({sql_col} AS VARCHAR) >= {ph}"));
             }
         }
 
         let max_v = cf.max_val.trim();
         if !max_v.is_empty() {
             if is_num {
-                if let Ok(num) = max_v.replace(',', "").parse::<f64>() {
-                    clauses.push(format!("TRY_CAST({sql_col} AS DOUBLE) <= ?"));
-                    params.push(DuckValue::Double(num));
+                if let Ok(num) = max_v.replace([',', '$', ' '], "").parse::<f64>() {
+                    if num.is_finite() {
+                        let ph = sink.push_arg(DuckValue::Double(num));
+                        clauses.push(format!(
+                            "(isfinite(TRY_CAST({sql_col} AS DOUBLE)) AND TRY_CAST({sql_col} AS DOUBLE) <= {ph})"
+                        ));
+                    }
                 }
             } else {
-                clauses.push(format!("CAST({sql_col} AS VARCHAR) <= ?"));
-                params.push(DuckValue::Text(max_v.to_string()));
+                let ph = sink.push_arg(DuckValue::Text(max_v.to_string()));
+                clauses.push(format!("CAST({sql_col} AS VARCHAR) <= {ph}"));
             }
         }
 
         if cf.non_zero_only {
             clauses.push(format!(
-                "(TRY_CAST({sql_col} AS DOUBLE) IS NOT NULL AND TRY_CAST({sql_col} AS DOUBLE) != 0)"
+                "(isfinite(TRY_CAST({sql_col} AS DOUBLE)) AND TRY_CAST({sql_col} AS DOUBLE) != 0)"
             ));
         }
 
@@ -632,17 +721,19 @@ fn build_where_clause(
                 if let Some(cm) = col_meta {
                     let idx_1based = (cm.col_pos + 1) as i64;
                     let low = ct_ch.to_ascii_lowercase().to_string();
-                    clauses.push(format!("lower(substr(_cell_types, {idx_1based}, 1)) = ?"));
-                    params.push(DuckValue::Text(low));
+                    let ph = sink.push_arg(DuckValue::Text(low));
+                    clauses.push(format!(
+                        "COALESCE(NULLIF(lower(substr(_cell_types, {idx_1based}, 1)), ''), '_') = {ph}"
+                    ));
                 }
             }
         }
     }
 
     if clauses.is_empty() {
-        (String::new(), params)
+        String::new()
     } else {
-        (format!("WHERE {}", clauses.join(" AND ")), params)
+        format!("WHERE {}", clauses.join(" AND "))
     }
 }
 
@@ -665,10 +756,7 @@ fn order_by_clause(
     };
     let dir = if s.ascending { "ASC" } else { "DESC" };
     let col_meta = cols.iter().find(|c| c.internal_id == s.col_id);
-    let valid_special = matches!(
-        s.col_id.as_str(),
-        "_excel_row" | "_row_id" | "_workbook" | "_sheet_name"
-    );
+    let valid_special = is_valid_special_col(&s.col_id, has_combined_meta, is_external, true);
 
     if col_meta.is_none() && !valid_special {
         return default_order;
@@ -676,7 +764,9 @@ fn order_by_clause(
 
     let ident = quote_ident(&s.col_id);
     let expr = if col_meta.is_some_and(|c| c.inferred_kind == ColumnKind::Number) {
-        format!("TRY_CAST({ident} AS DOUBLE) {dir} NULLS LAST, {ident} {dir} NULLS LAST")
+        format!(
+            "CASE WHEN isfinite(TRY_CAST({ident} AS DOUBLE)) THEN TRY_CAST({ident} AS DOUBLE) END {dir} NULLS LAST, {ident} {dir} NULLS LAST"
+        )
     } else {
         format!("{ident} {dir} NULLS LAST")
     };
@@ -743,7 +833,8 @@ pub fn query_dataset_summary(
         let cleaned = format!(
             "NULLIF(REPLACE(REPLACE(REPLACE(TRIM(CAST({ident} AS VARCHAR)), ',', ''), '$', ''), ' ', ''), '')"
         );
-        let parsed = format!("TRY_CAST({cleaned} AS DOUBLE)");
+        let raw_try = format!("TRY_CAST({cleaned} AS DOUBLE)");
+        let parsed = format!("CASE WHEN isfinite({raw_try}) THEN {raw_try} END");
         select_exprs.push(format!("COALESCE(SUM({parsed}), 0.0)::DOUBLE"));
         select_exprs.push(format!("COUNT({parsed})::BIGINT"));
         select_exprs.push(format!(
@@ -831,7 +922,7 @@ pub fn query_dataset_slice(
     let rel_ident = quote_ident(&relation);
 
     let start_c = col_slice_start.min(cols.len());
-    let end_c = (start_c + col_slice_count).min(cols.len());
+    let end_c = start_c.saturating_add(col_slice_count).min(cols.len());
     let visible_cols = &cols[start_c..end_c];
 
     let mut select_parts = Vec::with_capacity(7 + visible_cols.len());
@@ -863,8 +954,8 @@ pub fn query_dataset_slice(
         "SELECT {} FROM {rel_ident} {where_sql} {order_sql} LIMIT ? OFFSET ?",
         select_parts.join(", ")
     );
-    params.push(DuckValue::BigInt(limit as i64));
-    params.push(DuckValue::BigInt(offset as i64));
+    params.push(DuckValue::BigInt(limit.min(i64::MAX as usize) as i64));
+    params.push(DuckValue::BigInt(offset.min(i64::MAX as usize) as i64));
 
     let refs = as_sql_refs(&params);
     let mut stmt = conn.prepare(&sql).context("preparing slice query")?;
@@ -907,8 +998,7 @@ pub fn query_distinct_values(
     let (relation, cols, has_combined_meta, is_external) =
         resolve_target_relation(catalog, target)?;
     let valid = cols.iter().any(|c| c.internal_id == col_id)
-        || (has_combined_meta && matches!(col_id, "_workbook" | "_sheet_name"))
-        || col_id == "_excel_row";
+        || is_valid_special_col(col_id, has_combined_meta, is_external, false);
     if !valid {
         bail!("Invalid column identifier '{col_id}'");
     }
@@ -920,13 +1010,13 @@ pub fn query_distinct_values(
 
     let s = search_text.trim();
     if !s.is_empty() {
-        let extra = format!("CAST({sql_col} AS VARCHAR) ILIKE ?");
+        let extra = format!("contains(lower(CAST({sql_col} AS VARCHAR)), lower(?))");
         if where_sql.is_empty() {
             where_sql = format!("WHERE {extra}");
         } else {
             where_sql.push_str(&format!(" AND {extra}"));
         }
-        params.push(DuckValue::Text(format!("%{s}%")));
+        params.push(DuckValue::Text(s.to_string()));
     }
 
     let rel_ident = quote_ident(&relation);
@@ -961,6 +1051,9 @@ pub fn query_range_stats(
     sort: Option<&SortSpec>,
     range: CellRange,
 ) -> Result<SelectionStats> {
+    if range.r_min > range.r_max || range.c_min > range.c_max {
+        return Ok(SelectionStats::default());
+    }
     let (relation, cols, has_combined_meta, is_external) =
         resolve_target_relation(catalog, target)?;
     let row_span = range.r_max.saturating_sub(range.r_min) + 1;
@@ -973,6 +1066,10 @@ pub fn query_range_stats(
     let mut num_count_exprs = Vec::new();
     let mut sum_exprs = Vec::new();
 
+    if !is_external {
+        selected_col_idents.push("_cell_types".to_string());
+    }
+
     for c in range.c_min..=range.c_max {
         let Some(col) = cols.get(c) else {
             continue;
@@ -982,13 +1079,25 @@ pub fn query_range_stats(
         count_exprs.push(format!(
             "COALESCE(SUM(CASE WHEN {sc} IS NOT NULL AND CAST({sc} AS VARCHAR) != '' THEN 1 ELSE 0 END), 0)"
         ));
-        if col.inferred_kind == ColumnKind::Number {
-            num_count_exprs.push(format!("COUNT(TRY_CAST({sc} AS DOUBLE))"));
-            sum_exprs.push(format!("COALESCE(SUM(TRY_CAST({sc} AS DOUBLE)), 0.0)"));
+        if is_external {
+            if col.inferred_kind == ColumnKind::Number {
+                let parsed = format!(
+                    "CASE WHEN isfinite(TRY_CAST({sc} AS DOUBLE)) THEN TRY_CAST({sc} AS DOUBLE) END"
+                );
+                num_count_exprs.push(format!("COUNT({parsed})"));
+                sum_exprs.push(format!("COALESCE(SUM({parsed}), 0.0)"));
+            }
+        } else {
+            let idx_1based = (col.col_pos + 1) as i64;
+            let parsed = format!(
+                "CASE WHEN lower(substr(_cell_types, {idx_1based}, 1)) = 'n' AND isfinite(TRY_CAST({sc} AS DOUBLE)) THEN TRY_CAST({sc} AS DOUBLE) END"
+            );
+            num_count_exprs.push(format!("COUNT({parsed})"));
+            sum_exprs.push(format!("COALESCE(SUM({parsed}), 0.0)"));
         }
     }
 
-    if selected_col_idents.is_empty() {
+    if count_exprs.is_empty() {
         return Ok(SelectionStats::default());
     }
 
@@ -1124,6 +1233,10 @@ pub fn update_optional_gl_roles(
 
     let gl_view =
         create_optional_gl_view_if_mapped(conn, sheet.sheet_id, &sheet.data_view_name, &det_cols)?;
+    if gl_view.is_none() {
+        let old_view = format!("v_gl_analysis_sheet_{:06}", sheet.sheet_id);
+        let _ = conn.execute_batch(&format!("DROP VIEW IF EXISTS {};", quote_ident(&old_view)));
+    }
     conn.execute(
         "UPDATE _rustd_sheets SET gl_view_name = ? WHERE sheet_id = ?",
         params![gl_view, sheet.sheet_id],
@@ -1185,10 +1298,11 @@ fn validate_readonly_sql(sql: &str) -> Result<String> {
         bail!("SQL query is empty");
     }
     let stripped = strip_sql_comments_and_strings(trimmed);
-    if stripped.contains(';') {
+    let stripped_trimmed = stripped.trim().trim_end_matches(';').trim();
+    if stripped_trimmed.contains(';') {
         bail!("Only a single read-only SQL statement is permitted");
     }
-    let tokens: Vec<String> = stripped
+    let tokens: Vec<String> = stripped_trimmed
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|t| !t.is_empty())
         .map(|t| t.to_ascii_uppercase())
@@ -1204,9 +1318,36 @@ fn validate_readonly_sql(sql: &str) -> Result<String> {
             "Only read-only queries (SELECT, WITH, DESCRIBE, SHOW, EXPLAIN, SUMMARIZE) are allowed"
         );
     }
-    const FORBIDDEN: [&str; 16] = [
-        "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE", "MERGE",
-        "COPY", "ATTACH", "DETACH", "CALL", "LOAD", "INSTALL", "EXPORT",
+    if first == "PRAGMA" && stripped_trimmed.contains('=') {
+        bail!("Mutating PRAGMA assignments are not permitted in read-only analysis mode");
+    }
+    const FORBIDDEN: [&str; 26] = [
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "DROP",
+        "ALTER",
+        "CREATE",
+        "TRUNCATE",
+        "MERGE",
+        "COPY",
+        "ATTACH",
+        "DETACH",
+        "CALL",
+        "LOAD",
+        "INSTALL",
+        "EXPORT",
+        "IMPORT",
+        "SET",
+        "RESET",
+        "USE",
+        "VACUUM",
+        "CHECKPOINT",
+        "PREPARE",
+        "EXECUTE",
+        "DEALLOCATE",
+        "GRANT",
+        "REVOKE",
     ];
     for tok in &tokens {
         if FORBIDDEN.contains(&tok.as_str()) {
@@ -1214,6 +1355,24 @@ fn validate_readonly_sql(sql: &str) -> Result<String> {
         }
     }
     Ok(trimmed.to_string())
+}
+
+fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'$' {
+            return Some(j + 1);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        j += 1;
+    }
+    None
 }
 
 fn strip_sql_comments_and_strings(sql: &str) -> String {
@@ -1230,10 +1389,18 @@ fn strip_sql_comments_and_strings(sql: &str) -> String {
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i = (i + 2).min(bytes.len());
             out.push(' ');
             continue;
         }
@@ -1246,6 +1413,35 @@ fn strip_sql_comments_and_strings(sql: &str) -> String {
                         continue;
                     }
                     i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(" '' ");
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(" _ident_ ");
+            continue;
+        }
+        if let Some(tag_end) = match_dollar_tag(bytes, i) {
+            let tag = &bytes[i..tag_end];
+            i = tag_end;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(tag) {
+                    i += tag.len();
                     break;
                 }
                 i += 1;
@@ -1294,6 +1490,10 @@ pub fn export_dataset_csv(
     let (where_sql, params) = build_where_clause(filter, &cols, has_combined_meta, is_external);
     let order_sql = order_by_clause(sort, &cols, has_combined_meta, is_external);
     let rel_ident = quote_ident(&relation);
+
+    if cols.is_empty() && !has_combined_meta {
+        bail!("Cannot export dataset with 0 columns");
+    }
 
     let mut select_cols = Vec::new();
     let mut headers = Vec::new();
@@ -1412,9 +1612,12 @@ pub fn export_dataset_xlsx(
                 .unwrap_or((CellType::String, false));
 
             // Write as Excel number ONLY when originally Number AND safely representable without precision loss
-            if ct == CellType::Number && v.len() <= 15 && !has_significant_leading_zero(&v) {
+            if ct == CellType::Number
+                && v.len() <= 15
+                && !has_significant_leading_zero(&v)
+            {
                 if let Ok(num) = v.parse::<f64>() {
-                    if num.is_finite() {
+                    if num.is_finite() && !(v.starts_with('-') && num == 0.0) {
                         ws.write_number(row_idx, ci as u16, num)?;
                         continue;
                     }
@@ -1431,7 +1634,7 @@ pub fn export_dataset_xlsx(
 }
 
 fn has_significant_leading_zero(s: &str) -> bool {
-    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
     unsigned.len() >= 2 && unsigned.starts_with('0') && !unsigned.starts_with("0.")
 }
 
@@ -1447,6 +1650,9 @@ pub fn export_dataset_parquet(
     ensure_parquet_extension_ready()?;
     let (relation, cols, has_combined_meta, is_external) =
         resolve_target_relation(catalog, target)?;
+    if cols.is_empty() && !has_combined_meta {
+        bail!("Cannot export dataset with 0 columns");
+    }
     let (where_sql, params) = build_where_clause(filter, &cols, has_combined_meta, is_external);
     let order_sql = order_by_clause(sort, &cols, has_combined_meta, is_external);
     let rel_ident = quote_ident(&relation);
@@ -1467,12 +1673,9 @@ pub fn export_dataset_parquet(
     for c in &cols {
         select_cols.push(quote_ident(&c.internal_id));
     }
-    let escaped_path = path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .replace('\'', "''");
+    let escaped_path = duckdb_path_literal(path);
 
-    let (where_inline, _) =
+    let where_inline =
         build_inline_where_for_copy(filter, &cols, has_combined_meta, is_external);
     let sql = format!(
         "COPY (SELECT {} FROM {rel_ident} {where_inline} {order_sql}) TO '{escaped_path}' (FORMAT PARQUET, COMPRESSION ZSTD);",
@@ -1488,31 +1691,28 @@ fn build_inline_where_for_copy(
     cols: &[DynamicColumn],
     has_combined_meta: bool,
     is_external: bool,
-) -> (String, ()) {
-    let (where_sql, params) = build_where_clause(filter, cols, has_combined_meta, is_external);
-    if params.is_empty() {
-        return (where_sql, ());
-    }
-    let mut out = String::with_capacity(where_sql.len() + 64);
-    let mut param_idx = 0usize;
-    for ch in where_sql.chars() {
-        if ch == '?' && param_idx < params.len() {
-            match &params[param_idx] {
-                DuckValue::Text(s) => {
-                    out.push('\'');
-                    out.push_str(&s.replace('\'', "''"));
-                    out.push('\'');
-                }
-                DuckValue::Double(d) => out.push_str(&d.to_string()),
-                DuckValue::BigInt(i) => out.push_str(&i.to_string()),
-                _ => out.push_str("NULL"),
+) -> String {
+    let mut sink = SqlArgSink::Inline;
+    build_where_clause_with_sink(filter, cols, has_combined_meta, is_external, &mut sink)
+}
+
+fn extract_first_sql_string_literal(s: &str) -> Option<String> {
+    let start = s.find('\'')?;
+    let mut chars = s[start + 1..].chars().peekable();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return Some(out);
             }
-            param_idx += 1;
         } else {
             out.push(ch);
         }
     }
-    (out, ())
+    None
 }
 
 /// Loads the persisted Step 7 audit report from an existing v3 `.duckdb` dataset (or `None` for external DBs).
@@ -1522,7 +1722,7 @@ pub fn load_saved_audit_report(
 ) -> Result<Option<ImportAuditReport>> {
     let has_audit: bool = conn
         .query_row(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name IN ('_rustd_audit_sheets', '_rustd_sheets', '_rustd_meta')",
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name IN ('_rustd_audit_sheets', '_rustd_sheets', '_rustd_meta')",
             [],
             |r| r.get::<_, i64>(0),
         )
@@ -1531,6 +1731,15 @@ pub fn load_saved_audit_report(
     if !has_audit {
         return Ok(None);
     }
+
+    let has_workbooks: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = '_rustd_workbooks'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        >= 1;
 
     let mut meta = HashMap::<String, String>::new();
     {
@@ -1542,6 +1751,8 @@ pub fn load_saved_audit_report(
             }
         }
     }
+    let import_status_str = meta.get("import_status").map(|s| s.as_str()).unwrap_or("");
+    let cancelled = import_status_str == "CANCELLED";
     let output_format = meta
         .get("output_format")
         .cloned()
@@ -1558,10 +1769,8 @@ pub fn load_saved_audit_report(
             .ok()
             .flatten()
             .and_then(|g| {
-                let q1 = g.find('\'')?;
-                let rest = &g[q1 + 1..];
-                let q2 = rest.find('\'')?;
-                PathBuf::from(&rest[..q2])
+                let first_path = extract_first_sql_string_literal(&g)?;
+                PathBuf::from(first_path)
                     .parent()?
                     .parent()?
                     .parent()
@@ -1581,7 +1790,7 @@ pub fn load_saved_audit_report(
 
     let mut sheets = Vec::<SheetAuditRecord>::new();
     {
-        let mut stmt = conn.prepare(
+        let query_sql = if has_workbooks {
             "SELECT a.sheet_id, a.workbook_name, w.file_path, a.sheet_name, \
                     COALESCE(s.sheet_index, 0)::BIGINT, \
                     a.declared_dimension, a.observed_dimension, \
@@ -1596,8 +1805,24 @@ pub fn load_saved_audit_report(
              FROM _rustd_audit_sheets a \
              LEFT JOIN _rustd_sheets s ON a.sheet_id = s.sheet_id \
              LEFT JOIN _rustd_workbooks w ON s.workbook_id = w.workbook_id \
-             ORDER BY a.sheet_id",
-        )?;
+             ORDER BY a.sheet_id"
+        } else {
+            "SELECT a.sheet_id, a.workbook_name, NULL::VARCHAR, a.sheet_name, \
+                    COALESCE(s.sheet_index, 0)::BIGINT, \
+                    a.declared_dimension, a.observed_dimension, \
+                    a.original_row_count, a.imported_row_count, \
+                    COALESCE(s.data_rows, 0)::BIGINT, \
+                    a.original_col_count, a.imported_col_count, \
+                    a.original_non_empty_cells, a.imported_non_empty_cells, \
+                    a.original_formula_cells, a.imported_formula_cells, \
+                    a.error_cell_count, a.cells_verified, \
+                    a.mismatches_json, a.unsupported_features_json, a.conversion_warnings_json, \
+                    a.import_error, a.validation_status \
+             FROM _rustd_audit_sheets a \
+             LEFT JOIN _rustd_sheets s ON a.sheet_id = s.sheet_id \
+             ORDER BY a.sheet_id"
+        };
+        let mut stmt = conn.prepare(query_sql)?;
         let mut iter = stmt.query([])?;
         while let Some(r) = iter.next()? {
             let mismatches_json: String = r.get(18)?;
@@ -1677,9 +1902,9 @@ pub fn load_saved_audit_report(
         total_errors += s.error_cell_count;
     }
 
-    let overall_status = if failed > 0 {
+    let overall_status = if cancelled || failed > 0 || import_status_str == "COMPLETE_WITH_ERRORS" {
         ValidationStatus::Fail
-    } else if warned > 0 {
+    } else if warned > 0 || import_status_str == "COMPLETE_WITH_WARNINGS" {
         ValidationStatus::Warning
     } else {
         ValidationStatus::Pass
@@ -1696,7 +1921,7 @@ pub fn load_saved_audit_report(
 
     Ok(Some(ImportAuditReport {
         overall_status,
-        cancelled: false,
+        cancelled,
         fatal_error: None,
         total_workbooks: wb_names.len(),
         total_sheets: sheets.len(),
@@ -1731,8 +1956,210 @@ mod tests {
         assert!(validate_readonly_sql("SELECT * FROM raw_sheet_000001 LIMIT 10").is_ok());
         assert!(validate_readonly_sql("WITH x AS (SELECT 1) SELECT * FROM x").is_ok());
         assert!(validate_readonly_sql("DESCRIBE raw_sheet_000001").is_ok());
+        assert!(validate_readonly_sql("SELECT REPLACE(col_0001, '-', '') FROM v_sheet_000001").is_ok());
+        assert!(validate_readonly_sql("SELECT \"UPDATE\", \"DELETE\" FROM v_sheet_000001; -- ok").is_ok());
+        assert!(validate_readonly_sql("SELECT 'foo; DROP TABLE x' AS s").is_ok());
+        assert!(validate_readonly_sql("SELECT $$DROP TABLE x;$$ AS s").is_ok());
         assert!(validate_readonly_sql("DROP TABLE raw_sheet_000001").is_err());
         assert!(validate_readonly_sql("UPDATE raw_sheet_000001 SET col_0001 = 'x'").is_err());
         assert!(validate_readonly_sql("SELECT 1; DELETE FROM _rustd_sheets").is_err());
+        assert!(validate_readonly_sql("PRAGMA memory_limit = '10MB'").is_err());
+        assert!(validate_readonly_sql("SELECT /* outer /* inner */ 1 */ 2").is_ok());
+        assert!(validate_readonly_sql("/* a */ ; DROP TABLE x /* b */ SELECT 1").is_err());
+        assert!(validate_readonly_sql("SELECT 1 /* unclosed ; DROP TABLE x").is_ok());
+        assert!(validate_readonly_sql("SELECT 1; /* comment */ DROP TABLE x").is_err());
+    }
+
+    #[test]
+    fn like_escaping_and_inline_where_with_question_mark_columns() {
+        let cols = vec![
+            DynamicColumn {
+                col_pos: 0,
+                excel_letter: "A".into(),
+                internal_id: "Amount?".into(),
+                original_header: Some("Amount?".into()),
+                display_header: "Amount?".into(),
+                multi_header_parts: vec![],
+                is_blank_header: false,
+                is_duplicate_header: false,
+                duplicate_occurrence: 0,
+                inferred_kind: ColumnKind::Text,
+                dominant_num_fmt: None,
+                non_empty_count: 3,
+                numeric_count: 0,
+                optional_gl_role: None,
+            },
+            DynamicColumn {
+                col_pos: 1,
+                excel_letter: "B".into(),
+                internal_id: "Num?".into(),
+                original_header: Some("Num?".into()),
+                display_header: "Num?".into(),
+                multi_header_parts: vec![],
+                is_blank_header: false,
+                is_duplicate_header: false,
+                duplicate_occurrence: 0,
+                inferred_kind: ColumnKind::Number,
+                dominant_num_fmt: None,
+                non_empty_count: 3,
+                numeric_count: 3,
+                optional_gl_role: None,
+            },
+        ];
+        let mut filter = GridFilter::default();
+        filter.columns.insert(
+            "Amount?".to_string(),
+            ColumnFilter {
+                text_contains: "100%_a\\b'c".to_string(),
+                ..Default::default()
+            },
+        );
+        filter.columns.insert(
+            "Num?".to_string(),
+            ColumnFilter {
+                min_val: "NaN".to_string(),
+                ..Default::default()
+            },
+        );
+        let inline = build_inline_where_for_copy(&filter, &cols, false, true);
+        assert!(inline.contains("\"Amount?\""));
+        assert!(inline.contains("100%_a\\b''c"));
+        assert!(!inline.contains("NaN"));
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ext (\"Amount?\" VARCHAR, \"Num?\" DOUBLE);
+             INSERT INTO ext VALUES ('100%_a\\b''c', 10.0), ('1000_axb''c', 20.0), ('other', 30.0);",
+        )
+        .unwrap();
+        let cat = synthesize_external_catalog(&conn, vec!["ext".to_string()]).unwrap();
+        let res = query_dataset_slice(
+            &conn,
+            &cat,
+            &ActiveDatasetTarget::ExternalTable {
+                table_name: "ext".to_string(),
+            },
+            0,
+            10,
+            &filter,
+            None,
+            0,
+            50,
+        )
+        .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].values[0].as_deref(), Some("100%_a\\b'c"));
+    }
+
+    #[test]
+    fn summary_ignores_nan_inf_and_counts_them_skipped() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (_row_id BIGINT, _excel_row BIGINT, _row_kind VARCHAR, _is_blank_row BOOLEAN, _cell_types VARCHAR, col_0001 VARCHAR);
+             INSERT INTO t VALUES
+               (1, 2, 'data', FALSE, 'n', '100.50'),
+               (2, 3, 'data', FALSE, 's', 'NaN'),
+               (3, 4, 'data', FALSE, 's', 'Infinity'),
+               (4, 5, 'data', FALSE, 's', 'N/A'),
+               (5, 6, 'data', FALSE, 'n', '250.25'),
+               (6, 7, 'data', FALSE, 's', '$1,000.00');",
+        )
+        .unwrap();
+        let cat = DatasetCatalog {
+            sheets: vec![SheetCatalogEntry {
+                sheet_id: 1,
+                workbook_id: 1,
+                workbook_name: "wb.xlsx".into(),
+                sheet_name: "S1".into(),
+                sheet_index: 0,
+                sheet_state: "visible".into(),
+                has_header_row: true,
+                header_start_row: Some(1),
+                header_end_row: Some(1),
+                data_start_row: 2,
+                raw_table_name: "t".into(),
+                data_view_name: "t".into(),
+                gl_view_name: None,
+                parquet_glob: None,
+                declared_dimension: None,
+                observed_rows: 5,
+                data_rows: 5,
+                column_count: 1,
+                non_empty_cell_count: 5,
+                validation_status: "PASS".into(),
+                unsupported_features: vec![],
+                header_signature: String::new(),
+                import_error: None,
+                columns: vec![DynamicColumn {
+                    col_pos: 0,
+                    excel_letter: "A".into(),
+                    internal_id: "col_0001".into(),
+                    original_header: Some("AMT".into()),
+                    display_header: "AMT".into(),
+                    multi_header_parts: vec![],
+                    is_blank_header: false,
+                    is_duplicate_header: false,
+                    duplicate_occurrence: 0,
+                    inferred_kind: ColumnKind::Mixed,
+                    dominant_num_fmt: None,
+                    non_empty_count: 5,
+                    numeric_count: 2,
+                    optional_gl_role: None,
+                }],
+            }],
+            ..Default::default()
+        };
+        let target = ActiveDatasetTarget::Sheet {
+            sheet_id: 1,
+            raw_mode: false,
+        };
+        let sum = query_dataset_summary(
+            &conn,
+            &cat,
+            &target,
+            &GridFilter::default(),
+            &ManualTotalsRequest {
+                sum_cols: vec!["col_0001".to_string()],
+                net_pair: None,
+            },
+        )
+        .unwrap();
+        assert!((sum.stats.column_sums[0].sum - 1350.75).abs() < 1e-9);
+        assert_eq!(sum.stats.column_sums[0].numeric_count, 3);
+        assert_eq!(sum.stats.column_sums[0].skipped_non_numeric, 3);
+
+        let rstats = query_range_stats(
+            &conn,
+            &cat,
+            &target,
+            &GridFilter::default(),
+            None,
+            CellRange {
+                r_min: 0,
+                r_max: 5,
+                c_min: 0,
+                c_max: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(rstats.count, 6);
+        assert_eq!(rstats.numeric_count, 2);
+        assert!((rstats.sum - 350.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extracts_escaped_sql_string_literal_and_missing_db_does_not_create_file() {
+        let extracted = extract_first_sql_string_literal(
+            "['C:/Client''s Data/shards/sheets/sheet_000001/part_0000.parquet']",
+        );
+        assert_eq!(
+            extracted.as_deref(),
+            Some("C:/Client's Data/shards/sheets/sheet_000001/part_0000.parquet")
+        );
+
+        let missing = std::env::temp_dir().join(format!("rustd_missing_{}.duckdb", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert!(open_dataset_connection(&missing).is_err());
+        assert!(!missing.exists());
     }
 }

@@ -37,11 +37,21 @@ pub fn parse_clean_number_str(raw: &str) -> NumericParse {
 
     let mut negative = false;
     let mut work = s;
-    if work.starts_with('(') && work.ends_with(')') && work.len() >= 2 {
+    // Strip currency symbols/spaces around parentheses like `$(1,250.50)` or `USD (1,250.50)`
+    let mut had_outer_parens_or_trailing_minus = false;
+    let trimmed_currency_prefix = work
+        .trim_start_matches(['$', '€', '£', '¥', '₹', '₩', '₱', '฿', '₫', '¤', ' '])
+        .trim();
+    if trimmed_currency_prefix.starts_with('(')
+        && trimmed_currency_prefix.ends_with(')')
+        && trimmed_currency_prefix.len() >= 2
+    {
         negative = true;
-        work = work[1..work.len() - 1].trim();
+        had_outer_parens_or_trailing_minus = true;
+        work = trimmed_currency_prefix[1..trimmed_currency_prefix.len() - 1].trim();
     } else if work.ends_with('-') && work.len() >= 2 {
         negative = true;
+        had_outer_parens_or_trailing_minus = true;
         work = work[..work.len() - 1].trim();
     }
 
@@ -65,6 +75,17 @@ pub fn parse_clean_number_str(raw: &str) -> NumericParse {
     }
 
     let mut lower_cleaned = cleaned.to_ascii_lowercase();
+    let mut leading_sign: Option<char> = None;
+    if !had_outer_parens_or_trailing_minus
+        && (lower_cleaned.starts_with('-') || lower_cleaned.starts_with('+'))
+    {
+        let first = lower_cleaned.chars().next().unwrap();
+        let rest = &lower_cleaned[1..];
+        if CURRENCIES.iter().any(|c| rest.starts_with(c)) {
+            leading_sign = Some(first);
+            lower_cleaned = rest.to_string();
+        }
+    }
     for code in CURRENCIES {
         if let Some(rest) = lower_cleaned.strip_prefix(code) {
             lower_cleaned = rest.to_string();
@@ -72,6 +93,9 @@ pub fn parse_clean_number_str(raw: &str) -> NumericParse {
         if let Some(rest) = lower_cleaned.strip_suffix(code) {
             lower_cleaned = rest.to_string();
         }
+    }
+    if let Some(sign) = leading_sign {
+        lower_cleaned.insert(0, sign);
     }
 
     let final_str = lower_cleaned.trim();
@@ -103,7 +127,13 @@ pub fn parse_clean_date_str(raw: &str) -> DateParse {
         return DateParse::Dirty(Some(trimmed.to_string()));
     }
 
-    if trimmed.len() >= 10 {
+    if trimmed.is_char_boundary(10)
+        && (trimmed.len() == 10
+            || matches!(
+                trimmed.as_bytes().get(10),
+                Some(b' ' | b'T' | b't' | b'Z' | b'z')
+            ))
+    {
         if let Ok(d) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d") {
             return DateParse::Normalized(d.format("%Y-%m-%d").to_string());
         }
@@ -164,5 +194,28 @@ mod tests {
             parse_clean_date_str("not-a-date"),
             DateParse::Dirty(Some("not-a-date".into()))
         );
+        // UTF-8 multi-byte string crossing byte index 10 must not panic
+        assert_eq!(
+            parse_clean_date_str("2025年03月15日"),
+            DateParse::Dirty(Some("2025年03月15日".into()))
+        );
+        assert_eq!(
+            parse_clean_date_str("2025-03-15garbage"),
+            DateParse::Dirty(Some("2025-03-15garbage".into()))
+        );
+        assert_eq!(
+            parse_clean_date_str("2025-03-15T14:30:00Z"),
+            DateParse::Normalized("2025-03-15".into())
+        );
+        assert_eq!(
+            parse_clean_number_str("$(1,250.50)"),
+            NumericParse::Value(-1250.50)
+        );
+        assert_eq!(
+            parse_clean_number_str("-USD 1,250.50"),
+            NumericParse::Value(-1250.50)
+        );
+        assert_eq!(parse_clean_number_str("NaN"), NumericParse::Dirty);
+        assert_eq!(parse_clean_number_str("--100"), NumericParse::Dirty);
     }
 }

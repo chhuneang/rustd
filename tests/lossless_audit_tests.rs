@@ -17,13 +17,16 @@ use rustd::db::{
     query_distinct_values, query_range_stats, run_readonly_sql_analysis,
     update_optional_gl_roles, ColumnFilter, GridFilter, ManualTotalsRequest, SortSpec,
 };
-use rustd::grid_selection::{build_selection_tsv, compute_selection_stats, CellRange};
+use rustd::grid_selection::{build_selection_tsv, compute_selection_stats, CellRange, GridSelection};
 use rustd::header_detect::{scan_folder_structures, HeaderConfidence, DEFAULT_PREVIEW_ROWS};
 use rustd::ingest::{
     repair_sheets_in_db, run_lossless_ingest, ImportStage, IngestConfig, OutputFormat,
     ParquetCompression, PerformanceConfig, RepairConfig, SheetRepairSpec,
 };
-use rustd::schema::{ActiveDatasetTarget, CanonicalCol, ColumnKind};
+use rustd::schema::{
+    format_clean_excel_number, format_money, format_raw_f64, ActiveDatasetTarget, CanonicalCol,
+    ColumnKind, GridRow,
+};
 
 static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
 
@@ -2180,4 +2183,424 @@ fn test_23_parallel_parquet_ingest_no_extension_race() {
     assert_eq!(report.passed_sheets, 6);
     assert_eq!(report.failed_sheets, 0);
     assert_eq!(report.total_data_rows, 300);
+}
+
+#[test]
+fn test_24_literal_filter_escaping_nan_inf_summary_and_readonly_sql_edge_cases() {
+    let tmp = TempTestDir::new("t24_filter_nan_sql");
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    let xlsx = in_dir.join("edge_filters.xlsx");
+
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.set_name("EdgeData").unwrap();
+    ws.write_string(0, 0, "TAG").unwrap();
+    ws.write_string(0, 1, "AMT").unwrap();
+
+    let rows = [
+        ("100%_a\\b'c", Some(100.50), None),
+        ("1000_axb'c", None, Some("NaN")),
+        ("alpha", None, Some("Infinity")),
+        ("beta", Some(-25.25), None),
+        ("gamma", Some(50.00), None),
+        ("delta", None, Some("N/A")),
+    ];
+    for (idx, (tag, num_opt, txt_opt)) in rows.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        ws.write_string(r, 0, *tag).unwrap();
+        if let Some(n) = num_opt {
+            ws.write_number(r, 1, *n).unwrap();
+        } else if let Some(t) = txt_opt {
+            ws.write_string(r, 1, *t).unwrap();
+        }
+    }
+    wb.save(&xlsx).unwrap();
+
+    // Nonexistent DB path must fail without creating an empty DuckDB file
+    let missing_db = tmp.join("does_not_exist.duckdb");
+    assert!(open_dataset_connection(&missing_db).is_err());
+    assert!(!missing_db.exists());
+
+    let out_db = tmp.join("edge.duckdb");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let report = run_lossless_ingest(
+        default_test_ingest_config(in_dir, out_db.clone()),
+        cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.overall_status, ValidationStatus::Pass);
+
+    let (conn, cat) = open_dataset_connection(&out_db).unwrap();
+    let target = ActiveDatasetTarget::Sheet {
+        sheet_id: 1,
+        raw_mode: false,
+    };
+
+    // Literal wildcard escaping in text_contains, quick_search, distinct values, and Parquet export
+    let mut filter = GridFilter::default();
+    filter.columns.insert(
+        "col_0001".to_string(),
+        ColumnFilter {
+            text_contains: "100%_a\\b'c".to_string(),
+            ..Default::default()
+        },
+    );
+    let unfiltered =
+        query_dataset_slice(&conn, &cat, &target, 0, 2, &GridFilter::default(), None, 0, 20)
+            .unwrap();
+    assert_eq!(unfiltered.rows.len(), 6);
+    let slice =
+        query_dataset_slice(&conn, &cat, &target, 0, 2, &filter, None, 0, 20).unwrap();
+    assert_eq!(slice.rows.len(), 1);
+    assert_eq!(slice.rows[0].values[0].as_deref(), Some("100%_a\\b'c"));
+
+    let quick_filter = GridFilter {
+        quick_search: "100%_a\\b'c".to_string(),
+        search_columns: vec!["col_0001".to_string()],
+        columns: Default::default(),
+    };
+    let quick_slice =
+        query_dataset_slice(&conn, &cat, &target, 0, 2, &quick_filter, None, 0, 20).unwrap();
+    assert_eq!(quick_slice.rows.len(), 1);
+    assert_eq!(quick_slice.rows[0].values[0].as_deref(), Some("100%_a\\b'c"));
+
+    let distinct = query_distinct_values(
+        &conn,
+        &cat,
+        &target,
+        "col_0001",
+        &GridFilter::default(),
+        "100%_a\\b'c",
+        20,
+    )
+    .unwrap();
+    assert_eq!(distinct.len(), 1);
+    assert_eq!(distinct[0].value.as_deref(), Some("100%_a\\b'c"));
+
+    let pq_out = tmp.join("filtered.parquet");
+    let pq_rows = export_dataset_parquet(&conn, &cat, &target, &filter, None, &pq_out).unwrap();
+    assert_eq!(pq_rows, 1);
+    assert!(pq_out.is_file());
+
+    // Summary & range stats ignore "NaN" / "Infinity" strings and count them as skipped
+    let sum = query_dataset_summary(
+        &conn,
+        &cat,
+        &target,
+        &GridFilter::default(),
+        &ManualTotalsRequest {
+            sum_cols: vec!["col_0002".to_string()],
+            net_pair: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(sum.stats.row_count, 6);
+    assert_eq!(sum.stats.column_sums[0].numeric_count, 3);
+    assert_eq!(sum.stats.column_sums[0].skipped_non_numeric, 3);
+    assert!((sum.stats.column_sums[0].sum - 125.25).abs() < 1e-9);
+
+    let rstats = query_range_stats(
+        &conn,
+        &cat,
+        &target,
+        &GridFilter::default(),
+        None,
+        CellRange {
+            r_min: 0,
+            r_max: 5,
+            c_min: 1,
+            c_max: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(rstats.count, 6);
+    assert_eq!(rstats.numeric_count, 3);
+    assert!((rstats.sum - 125.25).abs() < 1e-9);
+
+    // Read-only SQL allows REPLACE(...) and trailing comments, blocks PRAGMA assignment and multi-statement mutations
+    let ok_sql = run_readonly_sql_analysis(
+        &conn,
+        "SELECT REPLACE(col_0001, '%', '') AS cleaned FROM v_sheet_000001 LIMIT 2; -- trailing comment",
+        10,
+    )
+    .unwrap();
+    assert_eq!(ok_sql.rows.len(), 2);
+    assert!(run_readonly_sql_analysis(&conn, "PRAGMA memory_limit = '64MB'", 10).is_err());
+    assert!(run_readonly_sql_analysis(&conn, "SELECT 1; DELETE FROM _rustd_sheets", 10).is_err());
+}
+
+#[test]
+fn test_25_vertical_header_merge_cross_sheet_formula_and_sharded_repair_audit() {
+    let tmp = TempTestDir::new("t25_vert_merge_formula");
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    let xlsx = in_dir.join("sub_a").join("report.xlsx");
+
+    let s1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Account</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Balances</t></is></c>
+    </row>
+    <row r="2">
+      <c r="B2" t="inlineStr"><is><t>DR</t></is></c>
+      <c r="C2" t="inlineStr"><is><t>CR</t></is></c>
+    </row>
+    <row r="3">
+      <c r="A3" t="inlineStr"><is><t>00100</t></is></c>
+      <c r="B3" t="n"><v>120.5</v></c>
+      <c r="C3" t="n"><f t="shared" ref="C3:C4" si="0">Sheet2!A1+'Sales Q1'!B1</f><v>30</v></c>
+    </row>
+    <row r="4">
+      <c r="A4" t="inlineStr"><is><t>00200</t></is></c>
+      <c r="B4" t="n"><v>45.0</v></c>
+      <c r="C4" t="n"><f t="shared" si="0"/><v>40</v></c>
+    </row>
+  </sheetData>
+  <mergeCells count="2">
+    <mergeCell ref="A1:A2"/>
+    <mergeCell ref="B1:C1"/>
+  </mergeCells>
+</worksheet>"#;
+    let s2_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="n"><v>10</v></c></row>
+    <row r="2"><c r="A2" t="n"><v>15</v></c></row>
+  </sheetData>
+</worksheet>"#;
+    let s3_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="B1" t="n"><v>20</v></c></row>
+    <row r="2"><c r="B2" t="n"><v>25</v></c></row>
+  </sheetData>
+</worksheet>"#;
+
+    write_ooxml_workbook(
+        &xlsx,
+        false,
+        &[],
+        None,
+        &[
+            OoxmlSheetSpec {
+                name: "Summary",
+                state: None,
+                sheet_xml: s1_xml,
+            },
+            OoxmlSheetSpec {
+                name: "Sheet2",
+                state: None,
+                sheet_xml: s2_xml,
+            },
+            OoxmlSheetSpec {
+                name: "Sales Q1",
+                state: None,
+                sheet_xml: s3_xml,
+            },
+        ],
+        &[],
+    );
+
+    // Same filename in a second subfolder (corrupted) to verify workbook_path disambiguation
+    let broken_xlsx = in_dir.join("sub_b").join("report.xlsx");
+    std::fs::create_dir_all(broken_xlsx.parent().unwrap()).unwrap();
+    std::fs::write(&broken_xlsx, b"BROKEN_ZIP").unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut scan =
+        scan_folder_structures(&in_dir, DEFAULT_PREVIEW_ROWS, 1, &cancel, |_, _, _| {}).unwrap();
+    let summary_plan = scan
+        .sheets
+        .iter_mut()
+        .find(|s| s.sheet_name == "Summary")
+        .unwrap();
+    summary_plan.set_header_selection(true, Some(1), Some(2), "2-row vertical+horizontal merge".into());
+    assert_eq!(summary_plan.columns.len(), 3);
+    // Vertical merge A1:A2 must NOT duplicate as "Account / Account"
+    assert_eq!(summary_plan.columns[0].display_header, "Account");
+    assert_eq!(summary_plan.columns[1].display_header, "Balances / DR");
+    assert_eq!(summary_plan.columns[2].display_header, "Balances / CR");
+
+    let out_db = tmp.join("sharded_edge.duckdb");
+    let mut cfg = default_test_ingest_config(in_dir, out_db.clone());
+    cfg.output_format = OutputFormat::ShardedParquet;
+    cfg.sharded_parquet_dir = Some(tmp.join("shards"));
+    cfg.resume_from_checkpoints = true;
+    cfg.sheet_plans = Some(scan.sheets);
+
+    let report = run_lossless_ingest(cfg, Arc::clone(&cancel), |_| {}).unwrap();
+    assert_eq!(report.overall_status, ValidationStatus::Fail);
+    assert_eq!(report.total_workbooks, 2);
+
+    let (conn, cat) = open_dataset_connection(&out_db).unwrap();
+    let sum_sheet = cat.sheets.iter().find(|s| s.sheet_name == "Summary").unwrap();
+    let target = ActiveDatasetTarget::Sheet {
+        sheet_id: sum_sheet.sheet_id,
+        raw_mode: false,
+    };
+    let slice = query_dataset_slice(&conn, &cat, &target, 0, 3, &GridFilter::default(), None, 0, 10)
+        .unwrap();
+    assert_eq!(slice.rows.len(), 2);
+
+    let slave_insp = query_cell_inspector(
+        &conn,
+        &cat,
+        &target,
+        4,
+        &sum_sheet.columns[2],
+        slice.rows[1].values[2].clone(),
+        &slice.rows[1].cell_types,
+    )
+    .unwrap();
+    assert_eq!(
+        slave_insp.formula_expr.as_deref(),
+        Some("Sheet2!A2+'Sales Q1'!B2")
+    );
+    assert_eq!(slave_insp.formula_kind.as_deref(), Some("shared_ref"));
+
+    // Assigning and clearing optional GL roles cleanly drops gl_view_name
+    update_optional_gl_roles(
+        &conn,
+        sum_sheet,
+        &[("col_0002".to_string(), Some(CanonicalCol::Debit))],
+    )
+    .unwrap();
+    let clear_all: Vec<(String, Option<CanonicalCol>)> = sum_sheet
+        .columns
+        .iter()
+        .map(|c| (c.internal_id.clone(), None))
+        .collect();
+    update_optional_gl_roles(&conn, sum_sheet, &clear_all).unwrap();
+    drop(conn);
+
+    let (conn2, cat2) = open_dataset_connection(&out_db).unwrap();
+    let sum_after = cat2
+        .sheets
+        .iter()
+        .find(|s| s.sheet_id == sum_sheet.sheet_id)
+        .unwrap();
+    assert!(sum_after.gl_view_name.is_none());
+
+    let saved_before = load_saved_audit_report(&conn2, &out_db).unwrap().unwrap();
+    assert_eq!(saved_before.overall_status, ValidationStatus::Fail);
+    let failed = saved_before
+        .sheets
+        .iter()
+        .find(|s| s.validation_status == ValidationStatus::Fail)
+        .unwrap()
+        .clone();
+    drop(conn2);
+
+    // Repair broken sub_b/report.xlsx in sharded mode and confirm manifest + DB become WARNING/PASS (shared_formula_slave warning)
+    let fixed_wb = tmp.join("fixed_sub_b.xlsx");
+    {
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.set_name("Fixed").unwrap();
+        ws.write_string(0, 0, "CODE").unwrap();
+        ws.write_string(1, 0, "OK").unwrap();
+        wb.save(&fixed_wb).unwrap();
+    }
+    let repaired = repair_sheets_in_db(
+        RepairConfig {
+            db_path: out_db.clone(),
+            repairs: vec![SheetRepairSpec {
+                sheet_id: failed.sheet_id,
+                source_path: fixed_wb,
+                source_sheet_name: "Fixed".to_string(),
+            }],
+            perf: PerformanceConfig::default_for_32gb(),
+        },
+        cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(repaired.failed_sheets, 0);
+    assert_ne!(repaired.overall_status, ValidationStatus::Fail);
+}
+
+#[test]
+fn test_26_grid_selection_clamped_cache_and_clean_number_formatting() {
+    let cols = vec![
+        rustd::schema::DynamicColumn {
+            col_pos: 0,
+            excel_letter: "A".into(),
+            internal_id: "col_0001".into(),
+            original_header: Some("ID".into()),
+            display_header: "ID".into(),
+            multi_header_parts: vec![],
+            is_blank_header: false,
+            is_duplicate_header: false,
+            duplicate_occurrence: 0,
+            inferred_kind: ColumnKind::Text,
+            dominant_num_fmt: None,
+            non_empty_count: 2,
+            numeric_count: 0,
+            optional_gl_role: None,
+        },
+        rustd::schema::DynamicColumn {
+            col_pos: 1,
+            excel_letter: "B".into(),
+            internal_id: "col_0002".into(),
+            original_header: Some("AMT".into()),
+            display_header: "AMT".into(),
+            multi_header_parts: vec![],
+            is_blank_header: false,
+            is_duplicate_header: false,
+            duplicate_occurrence: 0,
+            inferred_kind: ColumnKind::Number,
+            dominant_num_fmt: None,
+            non_empty_count: 2,
+            numeric_count: 2,
+            optional_gl_role: None,
+        },
+    ];
+    let rows = vec![
+        GridRow {
+            row_id: 6,
+            excel_row: 7,
+            row_kind: "data".into(),
+            is_blank_row: false,
+            cell_types: "sn".into(),
+            source_workbook: None,
+            source_sheet: None,
+            values: vec![Some("12.5".into())], // col_slice_start = 1
+        },
+        GridRow {
+            row_id: 7,
+            excel_row: 8,
+            row_kind: "data".into(),
+            is_blank_row: false,
+            cell_types: "sn".into(),
+            source_workbook: None,
+            source_sheet: None,
+            values: vec![Some("7.25".into())],
+        },
+    ];
+
+    let mut sel = GridSelection::default();
+    sel.begin_row_selection(5, 2, false);
+    sel.extend_row_drag(6, 2);
+    sel.end_drag();
+    sel.move_to(1_000_000, 1, 1_000_001, 2, true);
+    let range = sel.range().unwrap();
+
+    let stats = compute_selection_stats(range, 5, &rows, 1, &cols);
+    assert!(stats.has_uncached);
+    assert_eq!(stats.count, 2);
+    assert_eq!(stats.numeric_count, 2);
+    assert!((stats.sum - 19.75).abs() < 1e-9);
+
+    let tsv = build_selection_tsv(range, 5, &rows, 1);
+    assert_eq!(tsv, "\t12.5\n\t7.25");
+
+    assert_eq!(format_raw_f64(4e-11), "0.00000000004");
+    assert_eq!(format_clean_excel_number("1E-12"), "1E-12");
+    assert_eq!(format_clean_excel_number("+00102030"), "+00102030");
+    assert_eq!(format_clean_excel_number("34.98999999999999"), "34.99");
+    assert_eq!(format_money(-0.001), "0.00");
 }

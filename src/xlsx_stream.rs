@@ -1284,7 +1284,7 @@ fn parse_cell_element<R: std::io::BufRead>(
                 let local = e.local_name();
                 match local.as_ref() {
                     "v" => {
-                        raw_v = Some(read_text_until_end(xml, "v")?);
+                        raw_v = Some(read_text_until_end(xml, "v", true)?);
                     }
                     "is" => {
                         let (s, has_rich) = read_rich_text_container(xml, "is")?;
@@ -1294,7 +1294,7 @@ fn parse_cell_element<R: std::io::BufRead>(
                         inline_str = Some(s);
                     }
                     "f" => {
-                        let expr = read_text_until_end(xml, "f")?;
+                        let expr = read_text_until_end(xml, "f", false)?;
                         formula_info = parse_formula_attrs(
                             &e,
                             expr,
@@ -1508,17 +1508,24 @@ fn expand_shared_formula_offset(template: &str, row_delta: i64, col_delta: i64) 
     let bytes = template.as_bytes();
     let mut out = String::with_capacity(template.len() + 8);
     let mut i = 0usize;
-    let mut in_quote = false;
+    let mut in_double_quote = false;
+    let mut in_single_quote = false;
 
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'"' {
-            in_quote = !in_quote;
+        if b == b'"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
             out.push('"');
             i += 1;
             continue;
         }
-        if in_quote {
+        if b == b'\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if in_double_quote || in_single_quote {
             let ch = template[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
@@ -1537,10 +1544,9 @@ fn expand_shared_formula_offset(template: &str, row_delta: i64, col_delta: i64) 
                 end += 1;
             }
             let next_is_paren = end < bytes.len() && bytes[end] == b'(';
-            let prev_is_bang_or_quote =
-                start > 0 && (bytes[start - 1] == b'!' || bytes[start - 1] == b'\'');
+            let next_is_bang = end < bytes.len() && bytes[end] == b'!';
             let token = &template[start..end];
-            if !next_is_paren && !prev_is_bang_or_quote {
+            if !next_is_paren && !next_is_bang {
                 if let Some(translated) = offset_ref_or_range(token, row_delta, col_delta) {
                     out.push_str(&translated);
                     i = end;
@@ -1673,6 +1679,7 @@ fn skip_element<R: std::io::BufRead>(
 fn read_text_until_end<R: std::io::BufRead>(
     xml: &mut XmlReader<R>,
     end_local: &str,
+    unescape_x: bool,
 ) -> Result<String> {
     let mut buf = Vec::with_capacity(256);
     let mut out = String::new();
@@ -1680,12 +1687,10 @@ fn read_text_until_end<R: std::io::BufRead>(
         buf.clear();
         match xml.read_event_into(&mut buf)? {
             Event::Text(t) => {
-                let raw = t.xml10_content();
-                out.push_str(&unescape_excel_x_escapes(&raw));
+                out.push_str(&t.xml10_content());
             }
             Event::CData(c) => {
-                let raw = c.xml10_content();
-                out.push_str(&unescape_excel_x_escapes(&raw));
+                out.push_str(&c.xml10_content());
             }
             Event::GeneralRef(r) => {
                 append_general_ref(&r, &mut out)?;
@@ -1695,7 +1700,11 @@ fn read_text_until_end<R: std::io::BufRead>(
             _ => {}
         }
     }
-    Ok(out)
+    if unescape_x {
+        Ok(unescape_excel_x_escapes(&out).into_owned())
+    } else {
+        Ok(out)
+    }
 }
 
 /// Reads `<si>` or `<is>` text container, concatenating `<t>` elements and skipping `<rPh>` phonetic runs.
@@ -1717,7 +1726,7 @@ fn read_rich_text_container<R: std::io::BufRead>(
                 "r" if !in_rph => run_count += 1,
                 "rPr" if !in_rph => has_rpr = true,
                 "t" if !in_rph => {
-                    let part = read_text_until_end(xml, "t")?;
+                    let part = read_text_until_end(xml, "t", true)?;
                     out.push_str(&part);
                 }
                 _ => {}
@@ -2097,7 +2106,11 @@ pub fn classify_format_code(code: &str) -> (bool, bool) {
                 // Only inspect positive/primary section
                 break;
             }
-            'g' | 'G' if code.len() >= i + 7 && code[i..i + 7].eq_ignore_ascii_case("general") => {
+            'g' | 'G'
+                if code
+                    .get(i..i + 7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("general")) =>
+            {
                 i += 7;
                 continue;
             }
@@ -2280,9 +2293,18 @@ fn resolve_workbook_path(
         let rels = read_relationships(zip, zip_paths, entry_name)?;
         if let Some((_, target)) = rels.iter().find(|(_, v)| {
             let lv = v.to_ascii_lowercase();
+            lv.ends_with("/workbook.xml") || lv == "workbook.xml"
+        }) {
+            let candidate = resolve_relative_zip_path("", target);
+            if zip_paths.contains_key(&normalize_zip_path(&candidate)) {
+                return Ok(candidate);
+            }
+        }
+        if let Some((_, target)) = rels.iter().find(|(_, v)| {
+            let lv = v.to_ascii_lowercase();
             lv.ends_with("workbook.xml") || lv.contains("workbook")
         }) {
-            let candidate = target.trim_start_matches('/').to_string();
+            let candidate = resolve_relative_zip_path("", target);
             if zip_paths.contains_key(&normalize_zip_path(&candidate)) {
                 return Ok(candidate);
             }
@@ -2522,5 +2544,55 @@ mod tests {
             expand_shared_formula_offset("SUM(A2:A10)", 1, 2),
             "SUM(C3:C11)"
         );
+        assert_eq!(
+            expand_shared_formula_offset("Sheet2!A1+'Sales Q1'!B2+Q1!C3", 1, 1),
+            "Sheet2!B2+'Sales Q1'!C3+Q1!D4"
+        );
+    }
+
+    #[test]
+    fn handles_utf8_format_codes_surrogate_x_escapes_and_formula_literals() {
+        // Multi-byte UTF-8 after 'g' crossing byte offset 7 must not panic
+        assert_eq!(classify_format_code("g12345é"), (false, false));
+        assert_eq!(classify_format_code("g12345é yyyy-mm-dd"), (true, false));
+
+        // Split surrogate pair and literal _x000D_ in formula
+        let dir = std::env::temp_dir().join(format!("rustd_xlsx_edge_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let xlsx_path = dir.join("edge.xlsx");
+        {
+            let file = File::create(&xlsx_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#).unwrap();
+            zip.start_file("_rels/.rels", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="./xl/workbook.xml"/></Relationships>"#).unwrap();
+            zip.start_file("xl/workbook.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#).unwrap();
+            zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#).unwrap();
+            zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>_xD83D_<![CDATA[_xDE00_]]></t></is></c><c r="B1" t="n"><f>FIND("_x000D_",A1)</f><v>0</v></c></row></sheetData></worksheet>"#).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let (mut zip, ctx) = open_xlsx_context(&xlsx_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut rows = Vec::new();
+        stream_workbook_worksheet(&xlsx_path, Some(&mut zip), Some(&ctx), "Sheet1", &cancel, |r| {
+            rows.push(r);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells[0].value.as_deref(), Some("😀"));
+        assert_eq!(
+            rows[0].cells[1].formula.as_ref().map(|f| f.expr.as_str()),
+            Some(r#"FIND("_x000D_",A1)"#)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

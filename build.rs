@@ -6,6 +6,7 @@ use std::time::SystemTime;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DUCKDB_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=DEP_DUCKDB_INCLUDE");
 
     // Stage duckdb.dll only on non-GNU Windows targets when not building with `bundled`.
     let is_windows = env::var_os("CARGO_CFG_WINDOWS").is_some();

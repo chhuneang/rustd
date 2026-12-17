@@ -355,11 +355,12 @@ pub fn indeterminate_progress_bar(ui: &mut egui::Ui, height: f32, label: &str) {
     );
 
     let t = ui.input(|i| i.time) as f32;
-    let bar_w = (rect.width() * 0.28).max(36.0);
-    let travel = (rect.width() - bar_w).max(1.0);
+    let inner_w = (rect.width() - 3.0).max(1.0);
+    let bar_w = (inner_w * 0.28).clamp(24.0, inner_w);
+    let travel = (inner_w - bar_w).max(0.0);
     let phase = (t * 0.65) % 2.0;
     let norm = if phase <= 1.0 { phase } else { 2.0 - phase };
-    let x0 = rect.left() + norm * travel;
+    let x0 = rect.left() + 1.5 + norm * travel;
     let bar_rect = Rect::from_min_max(
         Pos2::new(x0, rect.top() + 1.5),
         Pos2::new((x0 + bar_w).min(rect.right() - 1.5), rect.bottom() - 1.5),

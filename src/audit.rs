@@ -283,14 +283,17 @@ pub fn reconcile_sheet(conn: &Connection, input: &SheetReconcileInput) -> Result
     let table_ident = format!("\"{}\"", input.raw_table_name.replace('"', "\"\""));
 
     // 1. Imported row count
-    let imported_row_count: u64 = conn
-        .query_row(
-            &format!("SELECT COUNT(*)::BIGINT FROM {table_ident}"),
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as u64;
+    let imported_row_count: u64 = match conn.query_row(
+        &format!("SELECT COUNT(*)::BIGINT FROM {table_ident}"),
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(cnt) => cnt.max(0) as u64,
+        Err(e) => {
+            mismatches.push(format!("Failed to count rows in {table_ident}: {e}"));
+            0
+        }
+    };
     if imported_row_count != input.original_row_count {
         mismatches.push(format!(
             "Row count mismatch: source={} vs imported={}",
@@ -300,16 +303,20 @@ pub fn reconcile_sheet(conn: &Connection, input: &SheetReconcileInput) -> Result
 
     // 2. Imported column count via DESCRIBE
     let mut imported_col_names = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(&format!("DESCRIBE {table_ident}")) {
-        if let Ok(mut rows) = stmt.query([]) {
-            while let Ok(Some(r)) = rows.next() {
-                if let Ok(col_name) = r.get::<_, String>(0) {
-                    if col_name.starts_with("col_") {
-                        imported_col_names.push(col_name);
+    match conn.prepare(&format!("DESCRIBE {table_ident}")) {
+        Ok(mut stmt) => match stmt.query([]) {
+            Ok(mut rows) => {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(col_name) = r.get::<_, String>(0) {
+                        if col_name.starts_with("col_") {
+                            imported_col_names.push(col_name);
+                        }
                     }
                 }
             }
-        }
+            Err(e) => mismatches.push(format!("Failed to describe {table_ident}: {e}")),
+        },
+        Err(e) => mismatches.push(format!("Failed to prepare DESCRIBE {table_ident}: {e}")),
     }
     let imported_col_count = imported_col_names.len();
     if imported_col_count != input.original_col_count {
@@ -327,12 +334,19 @@ pub fn reconcile_sheet(conn: &Connection, input: &SheetReconcileInput) -> Result
         for chunk in imported_col_names.chunks(80) {
             let expr = chunk
                 .iter()
-                .map(|c| format!("CASE WHEN \"{c}\" IS NOT NULL THEN 1 ELSE 0 END"))
+                .map(|c| {
+                    let esc = c.replace('"', "\"\"");
+                    format!("CASE WHEN \"{esc}\" IS NOT NULL THEN 1 ELSE 0 END")
+                })
                 .collect::<Vec<_>>()
                 .join(" + ");
             let sql = format!("SELECT COALESCE(SUM({expr}), 0)::BIGINT FROM {table_ident}");
-            let part: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap_or(0);
-            total += part.max(0) as u64;
+            match conn.query_row(&sql, [], |r| r.get::<_, i64>(0)) {
+                Ok(part) => total += part.max(0) as u64,
+                Err(e) => mismatches.push(format!(
+                    "Failed to count non-empty cells in {table_ident}: {e}"
+                )),
+            }
         }
         total
     };
@@ -354,57 +368,63 @@ pub fn reconcile_sheet(conn: &Connection, input: &SheetReconcileInput) -> Result
                COALESCE(SUM(length(_cell_types) - length(replace(lower(_cell_types), 'e', ''))), 0)::BIGINT \
              FROM {table_ident}"
         );
-        if let Ok((s_cnt, n_cnt, d_cnt, b_cnt, e_cnt)) = conn.query_row(&type_sql, [], |r| {
+        match conn.query_row(&type_sql, [], |r| {
             Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, i64>(2)? as u64,
-                r.get::<_, i64>(3)? as u64,
-                r.get::<_, i64>(4)? as u64,
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, i64>(4)?.max(0) as u64,
             ))
         }) {
-            if s_cnt != input.original_string_cells {
-                mismatches.push(format!(
-                    "String cell count mismatch: source={} vs imported={}",
-                    input.original_string_cells, s_cnt
-                ));
+            Ok((s_cnt, n_cnt, d_cnt, b_cnt, e_cnt)) => {
+                if s_cnt != input.original_string_cells {
+                    mismatches.push(format!(
+                        "String cell count mismatch: source={} vs imported={}",
+                        input.original_string_cells, s_cnt
+                    ));
+                }
+                if n_cnt != input.original_number_cells {
+                    mismatches.push(format!(
+                        "Number cell count mismatch: source={} vs imported={}",
+                        input.original_number_cells, n_cnt
+                    ));
+                }
+                if d_cnt != input.original_date_cells {
+                    mismatches.push(format!(
+                        "Date cell count mismatch: source={} vs imported={}",
+                        input.original_date_cells, d_cnt
+                    ));
+                }
+                if b_cnt != input.original_bool_cells {
+                    mismatches.push(format!(
+                        "Boolean cell count mismatch: source={} vs imported={}",
+                        input.original_bool_cells, b_cnt
+                    ));
+                }
+                if e_cnt != input.original_error_cells {
+                    mismatches.push(format!(
+                        "Excel error cell count mismatch: source={} vs imported={}",
+                        input.original_error_cells, e_cnt
+                    ));
+                }
             }
-            if n_cnt != input.original_number_cells {
-                mismatches.push(format!(
-                    "Number cell count mismatch: source={} vs imported={}",
-                    input.original_number_cells, n_cnt
-                ));
-            }
-            if d_cnt != input.original_date_cells {
-                mismatches.push(format!(
-                    "Date cell count mismatch: source={} vs imported={}",
-                    input.original_date_cells, d_cnt
-                ));
-            }
-            if b_cnt != input.original_bool_cells {
-                mismatches.push(format!(
-                    "Boolean cell count mismatch: source={} vs imported={}",
-                    input.original_bool_cells, b_cnt
-                ));
-            }
-            if e_cnt != input.original_error_cells {
-                mismatches.push(format!(
-                    "Excel error cell count mismatch: source={} vs imported={}",
-                    input.original_error_cells, e_cnt
-                ));
-            }
+            Err(e) => mismatches.push(format!("Failed to reconcile _cell_types in {table_ident}: {e}")),
         }
     }
 
     // 5. Formula count reconciliation
-    let imported_formula_cells: u64 = conn
-        .query_row(
-            "SELECT COUNT(*)::BIGINT FROM _rustd_formulas WHERE sheet_id = ?",
-            params![input.sheet_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as u64;
+    let imported_formula_cells: u64 = match conn.query_row(
+        "SELECT COUNT(*)::BIGINT FROM _rustd_formulas WHERE sheet_id = ?",
+        params![input.sheet_id],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(cnt) => cnt.max(0) as u64,
+        Err(e) => {
+            mismatches.push(format!("Failed to count formulas for sheet {}: {e}", input.sheet_id));
+            0
+        }
+    };
     if imported_formula_cells != input.original_formula_cells {
         mismatches.push(format!(
             "Formula count mismatch: source={} vs imported={}",
@@ -490,7 +510,10 @@ fn verify_sample_cells(
         .collect();
     let select_cols_sql = needed_cols
         .iter()
-        .map(|&cp| format!("\"{}\"", input.col_internal_ids[cp]))
+        .map(|&cp| {
+            let esc = input.col_internal_ids[cp].replace('"', "\"\"");
+            format!("\"{esc}\"")
+        })
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -604,4 +627,47 @@ fn verify_sample_cells(
     }
 
     Ok(verified)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_sheet_fails_loudly_when_target_table_is_missing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _rustd_formulas (sheet_id BIGINT, excel_row BIGINT, col_pos BIGINT, formula_expr VARCHAR, formula_kind VARCHAR, cached_value VARCHAR, cached_type VARCHAR);",
+        )
+        .unwrap();
+        let input = SheetReconcileInput {
+            sheet_id: 1,
+            workbook_name: "wb.xlsx".into(),
+            workbook_path: None,
+            sheet_name: "Empty".into(),
+            sheet_index: 0,
+            raw_table_name: "missing_raw_sheet".into(),
+            declared_dimension: None,
+            observed_dimension: None,
+            original_row_count: 0,
+            data_row_count: 0,
+            original_col_count: 0,
+            original_non_empty_cells: 0,
+            original_string_cells: 0,
+            original_number_cells: 0,
+            original_date_cells: 0,
+            original_bool_cells: 0,
+            original_error_cells: 0,
+            original_formula_cells: 0,
+            col_internal_ids: Vec::new(),
+            sample_checks: Vec::new(),
+            unsupported_features: Vec::new(),
+            conversion_warnings: Vec::new(),
+            import_error: None,
+            reused_cached_shard: false,
+        };
+        let rec = reconcile_sheet(&conn, &input).unwrap();
+        assert_eq!(rec.validation_status, ValidationStatus::Fail);
+        assert!(!rec.mismatches.is_empty());
+    }
 }

@@ -41,17 +41,22 @@ pub fn generate_benchmark_workbooks(
     sheets_count: usize,
 ) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let per_sheet = (total_rows / sheets_count.max(1)).max(1);
+    let sheets_count = sheets_count.max(1);
+    let per_sheet = total_rows / sheets_count;
     let mut remaining = total_rows;
     let sheets_per_wb = 2usize;
     let wb_count = sheets_count.div_ceil(sheets_per_wb);
 
     for wb_idx in 0..wb_count {
+        if total_rows > 0 && remaining == 0 {
+            break;
+        }
         let path = dir.join(format!("bench_wb_{wb_idx:03}.xlsx"));
         let mut wb = Workbook::new();
+        let mut added_any = false;
         for local_s in 0..sheets_per_wb {
             let global_s = wb_idx * sheets_per_wb + local_s;
-            if global_s >= sheets_count || remaining == 0 {
+            if global_s >= sheets_count || (total_rows > 0 && remaining == 0) {
                 break;
             }
             let n = if global_s == sheets_count - 1 {
@@ -62,6 +67,7 @@ pub fn generate_benchmark_workbooks(
             remaining -= n;
 
             let ws = wb.add_worksheet();
+            added_any = true;
             ws.set_name(format!("GL_Part_{global_s:02}"))?;
             let headers = [
                 "TRN_DT",
@@ -95,24 +101,45 @@ pub fn generate_benchmark_workbooks(
                 ws.write_string(row1, 9, "Synthetic GL benchmark row")?;
             }
         }
-        wb.save(&path)
-            .with_context(|| format!("saving benchmark workbook {}", path.display()))?;
+        if added_any {
+            wb.save(&path)
+                .with_context(|| format!("saving benchmark workbook {}", path.display()))?;
+        }
     }
     Ok(())
 }
 
-/// Runs progressive benchmarks (10k, 100k, and optionally 500k/1M) and prints a markdown summary table.
+struct TempBenchDirGuard(std::path::PathBuf);
+
+impl Drop for TempBenchDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs progressive benchmarks (up to `max_scale`: 10k, 100k, and optionally 500k/1M) and prints a markdown summary table.
 pub fn run_benchmark_suite(max_scale: usize) -> Result<Vec<BenchmarkRowResult>> {
     let base = std::env::temp_dir().join(format!("rustd_bench_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base)?;
+    let _guard = TempBenchDirGuard(base.clone());
 
-    let mut scales = vec![10_000usize, 100_000];
-    if max_scale >= 500_000 {
-        scales.push(500_000);
-    }
-    if max_scale >= 1_000_000 {
-        scales.push(1_000_000);
+    let mut scales = Vec::new();
+    if max_scale < 10_000 {
+        scales.push(max_scale.max(1));
+    } else {
+        scales.push(10_000);
+        if max_scale >= 100_000 {
+            scales.push(100_000);
+        } else if max_scale > 10_000 {
+            scales.push(max_scale);
+        }
+        if max_scale >= 500_000 {
+            scales.push(500_000);
+        }
+        if max_scale >= 1_000_000 {
+            scales.push(1_000_000);
+        }
     }
 
     let mut results = Vec::new();
@@ -269,11 +296,10 @@ pub fn run_benchmark_suite(max_scale: usize) -> Result<Vec<BenchmarkRowResult>> 
                 row.status
             );
             results.push(row);
+            let _ = std::fs::remove_dir_all(&run_dir);
         }
         let _ = std::fs::remove_dir_all(&xlsx_dir);
     }
-
-    let _ = std::fs::remove_dir_all(&base);
 
     println!("\n| Config | Rows | Workers | Chunk | Compression | Mode | Elapsed | Speed | Size | Peak RSS | Summary (ms) | Slice (ms) | Sort (ms) | Status |");
     println!("|---|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|");

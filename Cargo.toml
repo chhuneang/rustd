@@ -1,6 +1,6 @@
 [package]
 name = "rustd"
-version = "0.1.0"
+version = "4.1.0"
 edition = "2021"
 description = "Lossless, high-performance Excel data viewer and audit analysis workbench backed by DuckDB & Parquet"
 
